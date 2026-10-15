@@ -1,0 +1,2 @@
+# Los .ps1 se guardan byte a byte: run.ps1 verifica el SHA-256 de ConfigNuevoDC.ps1 tal como lo sirve GitHub
+*.ps1 -text

@@ -69,15 +69,6 @@ function Test-Prerequisites {
         Write-Log ERROR "Comprobación previa fallida: el módulo ActiveDirectory no está disponible."
         return $false
     }
-    try {
-        Import-Module ActiveDirectory -ErrorAction Stop
-    }
-    catch {
-        Write-Host "ERROR: no se pudo cargar el módulo 'ActiveDirectory': $($_.Exception.Message)" -ForegroundColor Red
-        Write-Log ERROR "Comprobación previa fallida: no se pudo cargar el módulo ActiveDirectory: $($_.Exception.Message)"
-        return $false
-    }
-    Write-Log INFO "Módulo ActiveDirectory cargado."
 
     $currentIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = New-Object Security.Principal.WindowsPrincipal($currentIdentity)
@@ -115,8 +106,103 @@ function Test-Prerequisites {
             Write-Log INFO "El operador decidió no arrancar el servicio ADWS."
         }
     }
+
+    # El módulo se carga después de revisar ADWS: en PowerShell 3.0 y 4.0, con ADWS parado, la carga falla y no se
+    # llegaría a ofrecer arrancarlo
+    $load = Import-ADModule
+    if ($load.Error) {
+        Write-Host "ERROR: no se pudo cargar el módulo 'ActiveDirectory': $($load.Error)" -ForegroundColor Red
+        Write-Log ERROR "Comprobación previa fallida: no se pudo cargar el módulo ActiveDirectory: $($load.Error)"
+        return $false
+    }
+    $adwsRunning = $adws -and (Get-Service -Name ADWS -ErrorAction SilentlyContinue).Status -eq 'Running'
+    if (-not $load.Ready -and $adwsRunning) {
+        # ADWS en marcha que aún no atiende el directorio: pasa durante un par de minutos después de arrancar el DC
+        # o el servicio (evento 1202 de ADWS y, cuando ya lo atiende, el 1200). Se espera en lugar de parar.
+        $bootText = ''
+        try {
+            $uptime = (Get-Date) - (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime
+            if ($uptime.TotalMinutes -lt 30) { $bootText = " (este DC arrancó hace $(Format-Age $uptime))" }
+        }
+        catch { }
+        $waitText = if ($script:AdwsWaitSeconds -ge 120) { "$([int]($script:AdwsWaitSeconds / 60)) minutos" } else { "$($script:AdwsWaitSeconds) s" }
+        Write-Host "AVISO: los Servicios web de Active Directory (ADWS) de este DC están en marcha, pero aún no atienden el directorio$bootText." -ForegroundColor Yellow
+        Write-Host "       Es normal durante unos minutos después de arrancar el DC o el servicio." -ForegroundColor Yellow
+        Write-Log AVISO "ADWS está en marcha pero aún no atiende el directorio$bootText. Se espera hasta $waitText."
+        Write-Host "       Esperando hasta $waitText (Ctrl+C para salir)" -NoNewline -ForegroundColor Yellow
+        $waitStart = Get-Date
+        $deadline = $waitStart.AddSeconds($script:AdwsWaitSeconds)
+        while (-not $load.Ready -and -not $load.Error -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds $script:AdwsRetrySeconds
+            Write-Host '.' -NoNewline -ForegroundColor Yellow
+            $load = Import-ADModule -Reload
+        }
+        Write-Host ''
+        $waited = [int]((Get-Date) - $waitStart).TotalSeconds
+        if ($load.Ready) {
+            Write-Status OK "ADWS ya atiende el directorio (al cabo de $waited s)." -Indent 0
+        }
+        elseif ($load.Error) {
+            Write-Host "ERROR: no se pudo cargar el módulo 'ActiveDirectory': $($load.Error)" -ForegroundColor Red
+            Write-Log ERROR "Comprobación previa fallida: no se pudo cargar el módulo ActiveDirectory: $($load.Error)"
+            return $false
+        }
+        else {
+            $reason = "sigue sin atender el directorio al cabo de $waited s"
+            Write-Host "ERROR: ADWS $reason." -ForegroundColor Red
+            Write-Host "Revisa los eventos de ADWS (Visor de eventos > Registros de aplicaciones y servicios > Active Directory Web Services):" -ForegroundColor Red
+            Write-Host "el 1202 indica que aún no atiende el directorio y el 1200, que ya lo atiende. Si no cambia, reinicia el servicio" -ForegroundColor Red
+            Write-Host "(Restart-Service ADWS), espera un par de minutos y vuelve a ejecutar el script." -ForegroundColor Red
+            Write-Log ERROR "Comprobación previa fallida: ADWS $reason."
+            return $false
+        }
+    }
+    elseif (-not $load.Ready) {
+        # Sin ADWS en este equipo, o parado: el módulo busca otro DC con ADWS y ninguno ha respondido
+        $cause = if ($adws) { 'el servicio ADWS de este DC está parado y ningún otro DC ha respondido por ADWS (puerto 9389)' }
+                 else { 'ningún DC ha respondido por los Servicios web de Active Directory (ADWS, puerto 9389)' }
+        $remedy = if ($adws) { 'Arranca ADWS (Start-Service ADWS)' } else { 'Comprueba que hay un DC accesible con ADWS en marcha' }
+        if (-not $load.Loaded) {
+            Write-Host "ERROR: no se pudo cargar el módulo 'ActiveDirectory': $cause." -ForegroundColor Red
+            Write-Host "$remedy, espera un par de minutos y vuelve a ejecutar el script." -ForegroundColor Red
+            Write-Log ERROR "Comprobación previa fallida: no se pudo cargar el módulo ActiveDirectory: $cause."
+            return $false
+        }
+        Write-Host "AVISO: $cause. Las opciones que consultan AD fallarán." -ForegroundColor Yellow
+        Write-Host "       $remedy y vuelve a ejecutar el script." -ForegroundColor Yellow
+        Write-Log AVISO "Módulo ActiveDirectory cargado sin la unidad AD: $cause."
+    }
+    Write-Log INFO "Módulo ActiveDirectory cargado."
     Write-Log INFO "Comprobaciones previas superadas (módulo AD disponible, consola elevada)."
     return $true
+}
+
+# Espera máxima a que ADWS atienda el directorio en las comprobaciones previas, y cada cuánto se reintenta (segundos)
+$script:AdwsWaitSeconds = 300
+$script:AdwsRetrySeconds = 10
+
+# Carga el módulo ActiveDirectory. Al cargarse, crea la unidad AD: contra el ADWS de este DC o, si no está en marcha
+# o el equipo no es un DC, contra el de otro DC. Si ADWS no atiende el directorio, en PowerShell 3.0 y 4.0 la carga
+# falla (InitializeDefaultDrives) y en la 5.1 termina con una advertencia y sin la unidad AD:. Devuelve Ready (el
+# módulo puede usar ADWS), Loaded (el módulo está cargado) y Error (otro error al cargarlo).
+# -Reload lo descarga antes: si ya estaba cargado sin la unidad AD:, cargarlo otra vez no hace nada.
+function Import-ADModule {
+    param([switch]$Reload)
+    $state = [PSCustomObject]@{ Ready = $false; Loaded = $false; Error = $null }
+    if ($Reload) { Remove-Module -Name ActiveDirectory -Force -ErrorAction SilentlyContinue }
+    try {
+        Import-Module ActiveDirectory -ErrorAction Stop -WarningAction SilentlyContinue
+    }
+    catch {
+        # El nombre de la operación no se traduce: vale en cualquier idioma
+        if ("$($_.Exception.Message)" -notmatch 'InitializeDefaultDrives') { $state.Error = $_.Exception.Message }
+        return $state
+    }
+    $state.Loaded = $true
+    # Con ADPS_LoadDefaultDrive = 0 el módulo no crea la unidad AD: a propósito; entonces se da por bueno
+    $state.Ready = $env:ADPS_LoadDefaultDrive -eq '0' -or
+                   [bool](Get-PSDrive -Name AD -PSProvider ActiveDirectory -ErrorAction SilentlyContinue)
+    return $state
 }
 
 # Versiones de Windows Server (número de compilación) en las que se ha probado el script, como DC escribible y como RODC,
@@ -354,6 +440,41 @@ function Read-YesNo {
         return ([string]::IsNullOrWhiteSpace($answer) -or $answer -match '^[sS]')
     }
     return ((Read-Host "$Prompt (S/N)") -match '^[sS]')
+}
+
+# Si una tecla cuenta como "cualquier tecla" para volver al menú. No cuentan Mayús, Ctrl, Alt, AltGr, Windows, la tecla
+# de menú contextual, Pausa, los bloqueos (Mayús, Num, Despl) ni las teclas multimedia y del navegador, solas o con Ctrl o Alt
+# pulsadas: así, cambiar de ventana (Alt+Tab) o pulsar Mayús no vuelve al menú, que borra la pantalla con el resultado.
+# $Key es un KeyInfo de $Host.UI.RawUI.ReadKey().
+function Test-MenuKey {
+    param([Parameter(Mandatory)]$Key)
+    $ignored = @(16..20) + @(91..93) + @(144, 145) + @(166..183)
+    if ($Key.VirtualKeyCode -eq 0 -or $Key.VirtualKeyCode -in $ignored) { return $false }
+    if ("$($Key.ControlKeyState)" -match 'CtrlPressed|AltPressed') { return $false }
+    return $true
+}
+
+# Espera a que se pulse una tecla para volver al menú. Solo la consola de PowerShell (también en Windows Terminal) lee
+# teclas sueltas; en ISE, en una sesión remota o en otro host, o si la lectura falla, se pide Enter.
+function Wait-AnyKey {
+    param([string]$Action = 'volver al menú')
+    if ($Host.Name -eq 'ConsoleHost') {
+        try {
+            $rawUI = $Host.UI.RawUI
+            # Descarta lo pulsado mientras se ejecutaba la tarea (p. ej., Enter durante una espera): si no, se volvería
+            # al menú en el acto y la pantalla se borraría antes de leer el resultado
+            $rawUI.FlushInputBuffer()
+            Write-Host "Pulsa cualquier tecla para $Action..." -NoNewline
+            do { $key = $rawUI.ReadKey('NoEcho,IncludeKeyDown') } until (Test-MenuKey $key)
+            Write-Host ''
+            return
+        }
+        catch {
+            Write-Host ''
+            Write-Log INFO "No se pudo leer una tecla suelta ($($_.Exception.Message)): se pide Enter."
+        }
+    }
+    $null = Read-Host "Pulsa Enter para $Action"
 }
 
 # Máscara de una zona de búsqueda inversa. Las zonas in-addr.arpa van por octetos completos. 
@@ -4198,13 +4319,10 @@ function Start-AdminConsole {
         # Lo que se muestre fuera de una tarea no va a su sección del resumen
         $script:SessionCaptureKey = $null
 
-        if ($continuar -and $choice -ne '0') {
+        # Para salir, la opción 0 del menú
+        if ($continuar) {
             Write-Host ""
-            $again = Read-Host "¿Volver al menú principal? (S/N)"
-            if ($again -notmatch '^[sS]') {
-                Write-Log INFO "El operador decidió no volver al menú principal."
-                $continuar = $false
-            }
+            Wait-AnyKey
         }
     }
 

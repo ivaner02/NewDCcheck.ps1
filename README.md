@@ -7,8 +7,10 @@ Consola de comprobación y configuración inicial de un controlador de dominio d
 En el DC, en una PowerShell **como administrador**:
 
 ```powershell
-[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; irm https://raw.githubusercontent.com/ivaner02/NewDCcheck.ps1/v2.0/run.ps1 | iex
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; irm https://raw.githubusercontent.com/ivaner02/NewDCcheck.ps1/main/run.ps1 | iex
 ```
+
+El comando ejecuta siempre la última versión publicada. Para una versión concreta, cambia `main` por su etiqueta (por ejemplo, `v2.1`).
 
 - La primera parte activa TLS 1.2, que GitHub exige. Windows Server 2012 R2 y 2016 no lo usan por defecto y, sin ella, la descarga falla con "No se puede crear un canal seguro SSL/TLS".
 - No se escribe ningún archivo del script en disco: `run.ps1` obtiene `ConfigNuevoDC.ps1` en memoria, **verifica su SHA-256** y lo ejecuta.
@@ -24,7 +26,7 @@ Al arrancar, el script comprueba:
 - módulo `ActiveDirectory` (presente en cualquier DC);
 - modo de lenguaje `FullLanguage`. Con AppLocker o WDAC en modo restringido no se ejecuta: el script no está firmado;
 - PowerShell 5.1 desde Windows Server 2016, o 3.0 en versiones anteriores (modo limitado);
-- el servicio ADWS en marcha en el propio DC. Si está parado, ofrece arrancarlo.
+- el servicio ADWS en marcha en el propio DC. Si está parado, ofrece arrancarlo; si aún no atiende el directorio (DC o servicio recién arrancado), espera hasta 5 minutos.
 
 ## Opciones del menú
 
@@ -41,7 +43,7 @@ Al arrancar, el script comprueba:
 | 9 | Compatibilidad del entorno: versiones de Windows, niveles funcionales, FRS o DFSR y DCs del bosque; qué versiones se pueden promover, fin de soporte y hasta dónde se pueden subir los niveles | No |
 | 10 | Resumen de la sesión: lo que ha averiguado cada opción, los cambios hechos y los equipos y puertos que no han respondido (se muestra también al salir y queda en el log) | No |
 
-Todo cambio pide confirmación antes de aplicarse.
+Todo cambio pide confirmación antes de aplicarse. Al terminar cada opción, cualquier tecla vuelve al menú (Mayús, Ctrl, Alt y similares no cuentan, para no borrar el resultado sin querer); para salir, la opción 0.
 
 **Opción 2 con fallos críticos en las validaciones:** explica los fallos y sus consecuencias (replicación e inicio de sesión con Kerberos) y pide escribir `CREAR` para crear la cuenta igualmente. Solo cancela sin preguntar si no responde el titular de los roles FSMO del propio dominio.
 
@@ -91,9 +93,10 @@ La ruta se muestra al salir. Las contraseñas nunca se escriben en el log.
 
 ## Versiones
 
-`run.ps1` de cada versión apunta a la `ConfigNuevoDC.ps1` de esa misma etiqueta y lleva su SHA-256. Las etiquetas publicadas no se modifican: una corrección se publica como versión nueva.
+`run.ps1` de cada versión apunta a la `ConfigNuevoDC.ps1` de esa misma etiqueta y lleva su SHA-256. La rama `main` solo recibe versiones publicadas, así que su `run.ps1` es el de la última. Las etiquetas publicadas no se modifican: una corrección se publica como versión nueva.
 
 | Versión | Cambios |
 |---|---|
+| v2.1 | Cualquier tecla vuelve al menú tras cada opción; se sale con la 0. Si ADWS aún no atiende el directorio (DC recién arrancado), lo explica y espera en lugar de parar; con ADWS parado en Windows Server 2012 R2, ofrece arrancarlo (antes fallaba la carga del módulo). El comando de ejecución usa la rama `main`: siempre la última versión. |
 | v2.0 | Opción 9 (compatibilidad del entorno) y opción 10 (resumen de la sesión). Modo limitado en Windows Server 2012 y 2012 R2 (PowerShell 3.0 o posterior). La opción 2 pide confirmación con fallos críticos en lugar de cancelar. Lanzador compatible con PowerShell 3.0 y con TLS 1.2. Probado en Windows Server 2012 R2, 2016, 2019, 2022 y 2025, con RODC y dominio hijo. |
 | v1.0 | Primera versión: opciones 1 a 8. Probada en Windows Server 2025. En 2012 R2 no funciona; en 2016 necesita la línea de TLS 1.2 delante del comando. |

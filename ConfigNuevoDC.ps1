@@ -5,11 +5,18 @@
 $script:LogFolder = if ($PSScriptRoot) { Join-Path $PSScriptRoot 'Logs' } else { Join-Path $env:ProgramData 'ConfigNuevoDC\Logs' }
 $script:LogFile = Join-Path $script:LogFolder "ConfigNuevoDC_$(Get-Date -Format 'yyyyMMdd').log"
 $script:LogWarningShown = $false
+# Ejecutado en memoria, el ámbito 'script' es el global de la ventana y sobrevive al script: lo que se guarda por sesión
+# se vacía aquí para que un segundo lanzamiento en la misma ventana no reutilice lo del anterior
+$script:RunContext = $null
+$script:RunContextRetry = $null
+$script:OsInfo = $null
 
 # Resumen de la sesión (opción 10 y al salir): lo que ha averiguado cada tarea, en una sección por tarea que se
 # sustituye al repetirla; los cambios hechos; el último resultado de cada puerto probado y el motivo de cada DC caído
 $script:SessionSections = @{}
 $script:SessionChanges = New-Object System.Collections.Generic.List[object]
+# Opciones interrumpidas por un error que la tarea no había previsto (se capturan en el menú)
+$script:SessionTaskErrors = New-Object System.Collections.Generic.List[object]
 $script:SessionPorts = @{}
 $script:SessionDownReasons = @{}
 # Sección de la tarea en curso que recoge sus avisos (Write-Status) y sus FALLO y ERROR (Write-Log)
@@ -94,8 +101,13 @@ function Test-Prerequisites {
                 Start-Service -Name ADWS -ErrorAction Stop
                 # El servicio tarda unos segundos en atender en el puerto 9389
                 $deadline = (Get-Date).AddSeconds(60)
-                while (-not (Test-TcpPort -ComputerName 'localhost' -Port 9389) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 3 }
-                Write-Status OK "servicio ADWS en marcha." -Indent 0
+                $adwsListening = Test-TcpPort -ComputerName 'localhost' -Port 9389
+                while (-not $adwsListening -and (Get-Date) -lt $deadline) {
+                    Start-Sleep -Seconds 3
+                    $adwsListening = Test-TcpPort -ComputerName 'localhost' -Port 9389
+                }
+                if ($adwsListening) { Write-Status OK "servicio ADWS en marcha." -Indent 0 }
+                else { Write-Status INFO "servicio ADWS arrancado, pero aún no responde en el puerto 9389." -Indent 0 }
                 Add-SessionChange "Servicio ADWS de este DC arrancado$(if ($adwsStartType -eq 'Disabled') { ' y pasado a inicio automático' })."
             }
             catch {
@@ -273,9 +285,12 @@ function Get-ServerVersionName {
 # Dónde se ejecuta el script y con qué permisos. Se calcula una vez por sesión.
 # Los grupos salen del token de la sesión (incluye grupos anidados): un cambio de pertenencia
 # no cuenta hasta volver a iniciar sesión, igual que para el resto de herramientas de Windows.
+# Si alguna consulta falla (p. ej., un fallo pasajero de ADWS), el contexto queda marcado como incompleto y se vuelve
+# a calcular pasados 30 s: así un fallo al arrancar no deja bloqueada la opción 2 toda la sesión.
 function Get-RunContext {
-    if ($script:RunContext) { return $script:RunContext }
+    if ($script:RunContext -and (-not $script:RunContext.Incomplete -or (Get-Date) -lt $script:RunContextRetry)) { return $script:RunContext }
     $context = [PSCustomObject]@{
+        Incomplete      = $false
         Computer        = $env:COMPUTERNAME
         IsDC            = $false
         IsRODC          = $false
@@ -306,6 +321,7 @@ function Get-RunContext {
         $context.IsWritableDC = $context.IsDC -and -not $context.IsRODC
     }
     catch {
+        $context.Incomplete = $true
         Write-Log AVISO "No se pudo determinar si este equipo es un DC escribible: $($_.Exception.Message)"
     }
     try {
@@ -329,10 +345,13 @@ function Get-RunContext {
         $context.SchemaAdmin = $tokenSids -contains "$rootSid-518"
     }
     catch {
+        $context.Incomplete = $true
         Write-Log AVISO "No se pudieron determinar los grupos del usuario: $($_.Exception.Message)"
     }
-    Write-Log INFO ("Contexto: equipo {0} | DC={1} RODC={2} | Domain Admins={3} Enterprise Admins={4} Schema Admins={5}" -f
-        $context.Computer, $context.IsDC, $context.IsRODC, $context.DomainAdmin, $context.EnterpriseAdmin, $context.SchemaAdmin)
+    Write-Log INFO ("Contexto: equipo {0} | DC={1} RODC={2} | Domain Admins={3} Enterprise Admins={4} Schema Admins={5}{6}" -f
+        $context.Computer, $context.IsDC, $context.IsRODC, $context.DomainAdmin, $context.EnterpriseAdmin, $context.SchemaAdmin,
+        $(if ($context.Incomplete) { ' | incompleto: se volverá a leer' }))
+    $script:RunContextRetry = (Get-Date).AddSeconds(30)
     $script:RunContext = $context
     return $context
 }
@@ -437,9 +456,9 @@ function Read-YesNo {
     param([Parameter(Mandatory)][string]$Prompt, [switch]$DefaultYes)
     if ($DefaultYes) {
         $answer = Read-Host "$Prompt (S/n)"
-        return ([string]::IsNullOrWhiteSpace($answer) -or $answer -match '^[sS]')
+        return ([string]::IsNullOrWhiteSpace($answer) -or $answer -match '^\s*[sS]')
     }
-    return ((Read-Host "$Prompt (S/N)") -match '^[sS]')
+    return ((Read-Host "$Prompt (S/N)") -match '^\s*[sS]')
 }
 
 # Si una tecla cuenta como "cualquier tecla" para volver al menú. No cuentan Mayús, Ctrl, Alt, AltGr, Windows, la tecla
@@ -738,13 +757,23 @@ function Get-TombstoneLifetime {
     return 60
 }
 
+# Fuente horaria de este equipo (w32tm /query /source). Si w32tm falla (p. ej., con el servicio de hora parado), su
+# salida es un texto de error y el código de salida no es 0: entonces Source queda vacío y el texto va en Error,
+# para no tomar el error por el nombre de la fuente.
+function Get-TimeSource {
+    $text = ([string](& w32tm /query /source 2>&1 | Select-Object -First 1)).Trim()
+    if ($LASTEXITCODE -eq 0) { return [PSCustomObject]@{ Source = $text; Error = $null } }
+    Write-Log AVISO "w32tm /query /source ha fallado (código $LASTEXITCODE): $text"
+    return [PSCustomObject]@{ Source = ''; Error = $(if ($text) { $text } else { "código $LASTEXITCODE" }) }
+}
+
 # Lee la fuente horaria hasta que cumpla la condición o pasen $Seconds: tras 'w32tm /resync /rediscover'
 # la fuente puede tardar unos segundos en cambiar
 function Wait-TimeSource {
     param([Parameter(Mandatory)][scriptblock]$Condition, [int]$Seconds = 20)
     $deadline = (Get-Date).AddSeconds($Seconds)
     do {
-        $source = ([string](& w32tm /query /source 2>&1 | Select-Object -First 1)).Trim()
+        $source = (Get-TimeSource).Source
         if (& $Condition $source) { break }
         Start-Sleep -Seconds 2
     } while ((Get-Date) -lt $deadline)
@@ -909,6 +938,544 @@ function Get-NewUserPassword {
             return Get-NewUserPassword
         }
     }
+}
+
+# ============================================================
+# Claves AES de las cuentas (inicio de sesión en DCs actualizados)
+# ============================================================
+# Las actualizaciones de Windows desde julio de 2026 (KB5073381, CVE-2026-20833) dejan todos los DCs, de 2012 a 2025, en
+# modo de cumplimiento: el KDC no acepta RC4 para las cuentas sin msDS-SupportedEncryptionTypes. Una cuenta solo tiene
+# claves AES si su contraseña se cambió en un DC con Windows Server 2008 o posterior: una contraseña que viene de los
+# tiempos de Windows Server 2003 (a menudo, la del Administrador integrado) solo tiene claves RC4, y la cuenta no puede
+# iniciar sesión en un DC actualizado aunque la contraseña sea correcta (comprobado en el laboratorio el 13/11: sin el modo
+# de cumplimiento entra; con él, "La credencial no es válida"). Un DC 2025 nuevo siempre llega actualizado: por eso el
+# fallo aparece al llegar a él. Además, un DC 2025 no emite tickets de inicio de sesión (TGT) cifrados con RC4: si krbtgt,
+# que cifra los tickets de todo el dominio, no tiene claves AES, falla el inicio de sesión de todas las cuentas en él.
+# Las claves no se pueden leer sin permisos de replicación de secretos: se deduce con datos que lee cualquier usuario.
+#  - El grupo 'Read-only Domain Controllers' (RID 521) se crea al llegar el primer DC Windows Server 2008 o posterior.
+#    Una contraseña anterior a esa fecha se da por SIN claves AES, aunque se cambiara en un DC 2008 que aún no tenía el
+#    rol de emulador PDC: así un DC 2003 actualizado después a 2008 no da un falso "sí". Si el grupo no existe, el
+#    dominio nunca ha tenido un DC 2008 o posterior y ninguna cuenta tiene claves AES.
+#  - Fecha de corte: el nivel funcional del dominio no puede ser 2008 o superior mientras quede un DC anterior. Si el nivel
+#    actual es 2008 o superior, la fecha de su último cambio (metadatos de replicación de msDS-Behavior-Version) es
+#    posterior a la retirada del último DC anterior a 2008: una contraseña cambiada después tiene claves AES seguro.
+#  - Entre las dos fechas (o desde la primera, si el nivel aún es anterior a 2008) convivieron DCs antiguos y nuevos. Con
+#    -CheckOrigin se mira en los metadatos de replicación (unicodePwd) en qué DC se cambió la contraseña:
+#      DC que sigue en el dominio, anterior a 2008 -> 'No';
+#      DC 2008 o posterior que ya lo era al cambiarla -> 'Yes';
+#      DC ya retirado, o actualizado de versión después del cambio -> 'Doubt': no se puede saber qué versión tenía.
+#    'Doubt' se trata como si faltaran: regenerar las claves con la misma contraseña no tiene coste, y un falso "sí"
+#    dejaría la cuenta sin poder iniciar sesión en los DCs actualizados.
+$script:AesKrbtgtManualUrl = 'https://learn.microsoft.com/windows-server/identity/ad-ds/manage/forest-recovery-guide/ad-forest-recovery-reset-the-krbtgt-password'
+$script:AesRc4Url = 'https://learn.microsoft.com/windows-server/security/kerberos/detect-remediate-rc4-kerberos'
+#  - Cuentas migradas desde otro dominio (tienen sIDHistory): si la herramienta de migración (ADMT) copió también la
+#    contraseña, llega como hash y el DC no genera claves AES, aunque la fecha de la contraseña sea reciente. No se
+#    puede distinguir de un cambio normal: si la contraseña es de los $script:AesMigrationDays días siguientes a la
+#    creación de la cuenta en este dominio, queda como 'Doubt'. Una contraseña posterior se da por cambiada por el
+#    usuario. No se detecta una copia de contraseñas hecha más tarde.
+$script:AesMigrationDays = 30
+$script:AesBaselines = @{}
+$script:AesDsaLevels = @{}
+# Cuentas (SID) cuyas claves se han regenerado en esta sesión con la opción 11: ya las tienen, diga lo que diga la deducción
+$script:AesRegenerated = @{}
+# Estado de la cuenta que ejecuta el script y de krbtgt (cabecera del menú); se lee al arrancar
+$script:AesStatus = $null
+
+# Fechas de referencia de un dominio para las claves AES:
+#  Date: llegada del primer DC Windows Server 2008 o posterior (creación del grupo RID 521); $null si nunca ha tenido uno.
+#  Cutoff: último cambio del nivel funcional del dominio, si es 2008 o superior; $null si es anterior o no se pudo leer.
+#  Level: nivel funcional actual del dominio (-1 si no se pudo leer).
+# Known = $false si no se pudo leer Date (no se guarda: se vuelve a intentar).
+function Get-AesKeyBaseline {
+    param([Parameter(Mandatory)][string]$DomainSid, [string]$Server)
+    if ($script:AesBaselines.ContainsKey($DomainSid)) { return $script:AesBaselines[$DomainSid] }
+    $baseline = [PSCustomObject]@{ Known = $true; Date = $null; Cutoff = $null; Level = -1 }
+    $srv = @{ ErrorAction = 'Stop' }
+    if ($Server) { $srv.Server = $Server }
+    try {
+        $baseline.Date = (Get-ADGroup -Identity "$DomainSid-521" -Properties whenCreated @srv).whenCreated
+    }
+    catch {
+        if ($_.Exception.GetType().Name -ne 'ADIdentityNotFoundException') {
+            Write-Log INFO "No se pudo leer el grupo 'Read-only Domain Controllers' ($DomainSid-521): $($_.Exception.Message)"
+            $baseline.Known = $false
+            return $baseline
+        }
+        Write-Log INFO "El dominio $DomainSid no tiene el grupo 'Read-only Domain Controllers': nunca ha tenido un DC Windows Server 2008 o posterior."
+    }
+    try {
+        $domainDn = (Get-ADDomain -Identity $DomainSid @srv).DistinguishedName
+        $baseline.Level = [int](Get-ADObject -Identity $domainDn -Properties 'msDS-Behavior-Version' @srv).'msDS-Behavior-Version'
+        if ($baseline.Level -ge 3) {
+            $baseline.Cutoff = (Get-ADReplicationAttributeMetadata -Object $domainDn -Properties 'msDS-Behavior-Version' @srv |
+                Where-Object { $_.AttributeName -eq 'msDS-Behavior-Version' } | Select-Object -First 1).LastOriginatingChangeTime
+        }
+    }
+    catch {
+        Write-Log INFO "No se pudo leer el nivel funcional del dominio $DomainSid ni cuándo cambió: $($_.Exception.Message)"
+    }
+    Write-Log INFO ("Claves AES, fechas de referencia del dominio {0}: primer DC 2008 o posterior = {1} | nivel funcional {2}, 2008 o superior desde = {3}" -f
+        $DomainSid, $(if ($baseline.Date) { $baseline.Date.ToString('g') } else { 'nunca' }), $baseline.Level, $(if ($baseline.Cutoff) { $baseline.Cutoff.ToString('g') } else { '-' }))
+    $script:AesBaselines[$DomainSid] = $baseline
+    return $baseline
+}
+
+# Nivel de un DC (msDS-Behavior-Version de su NTDS Settings) y desde cuándo lo tiene (cambia al promoverlo y al
+# actualizarlo de versión). Se guarda por sesión: varias cuentas suelen apuntar al mismo DC.
+function Get-AesDsaInfo {
+    param([Parameter(Mandatory)][string]$DsaDn, [string]$Server)
+    if ($script:AesDsaLevels.ContainsKey($DsaDn)) { return $script:AesDsaLevels[$DsaDn] }
+    $srv = @{ ErrorAction = 'Stop' }
+    if ($Server) { $srv.Server = $Server }
+    $info = [PSCustomObject]@{
+        Name       = (($DsaDn -split '(?<!\\),')[1]) -replace '^CN=', ''
+        Level      = [int](Get-ADObject -Identity $DsaDn -Properties 'msDS-Behavior-Version' @srv).'msDS-Behavior-Version'
+        LevelSince = $null
+    }
+    try {
+        $info.LevelSince = (Get-ADReplicationAttributeMetadata -Object $DsaDn -Properties 'msDS-Behavior-Version' @srv |
+            Where-Object { $_.AttributeName -eq 'msDS-Behavior-Version' } | Select-Object -First 1).LastOriginatingChangeTime
+    }
+    catch { Write-Log INFO "No se pudo leer desde cuándo tiene su nivel el DC $($info.Name): $($_.Exception.Message)" }
+    $script:AesDsaLevels[$DsaDn] = $info
+    return $info
+}
+
+# Claves AES de una cuenta. $Account: objeto de Get-ADUser con PasswordLastSet y msDS-SupportedEncryptionTypes.
+# State: 'Yes', 'No', 'Doubt' (no se puede asegurar: se trata como 'No') o 'Unknown' (no se pudo comprobar);
+# Short: texto breve para la cabecera del menú; Reason: explicación.
+# Rc4Only: configurada (msDS-SupportedEncryptionTypes) para usar solo RC4 o DES, sin los bits de AES (0x8 y 0x10).
+function Get-AccountAesKeyState {
+    param([Parameter(Mandatory)]$Account, [Parameter(Mandatory)]$Baseline, [string]$Server, [switch]$CheckOrigin, [switch]$IsKrbtgt)
+    $types = $Account.'msDS-SupportedEncryptionTypes'
+    $state = [PSCustomObject]@{
+        Name              = $Account.SamAccountName
+        DistinguishedName = $Account.DistinguishedName
+        PasswordLastSet   = $Account.PasswordLastSet
+        State             = 'Yes'
+        Short             = 'sí'
+        Reason            = $null
+        Rc4Only           = ($null -ne $types -and [int]$types -ne 0 -and ([int]$types -band 0x18) -eq 0)
+    }
+    $setDate = if ($Account.PasswordLastSet) { $Account.PasswordLastSet.ToString('dd/MM/yyyy') }
+    if (-not $Baseline.Known) {
+        $state.State = 'Unknown'; $state.Short = 'sin comprobar'
+        $state.Reason = 'no se pudo leer cuándo llegó al dominio el primer DC Windows Server 2008 o posterior'
+    }
+    elseif (-not $Account.PasswordLastSet) {
+        $state.State = 'Unknown'; $state.Short = 'sin comprobar'
+        $state.Reason = 'la cuenta no tiene fecha de contraseña (tiene que cambiarla en el próximo inicio de sesión)'
+    }
+    elseif ($Baseline.Cutoff -and $Account.PasswordLastSet -ge $Baseline.Cutoff) {
+        # Cambiada cuando el nivel funcional ya era 2008 o superior: no quedaba ningún DC anterior a 2008. Va antes que la
+        # fecha del grupo 521: en un dominio creado ya con ese nivel, krbtgt puede tener una contraseña unos segundos
+        # anterior a la creación de ese grupo, y no por eso le faltan las claves AES.
+    }
+    elseif (-not $Baseline.Date) {
+        $state.State = 'No'; $state.Short = "NO (contraseña del $setDate)"
+        $state.Reason = "contraseña del $setDate, y el dominio nunca ha tenido un DC Windows Server 2008 o posterior"
+    }
+    elseif ($Account.PasswordLastSet -lt $Baseline.Date) {
+        $state.State = 'No'; $state.Short = "NO (contraseña del $setDate)"
+        $state.Reason = "contraseña del $setDate, anterior al primer DC Windows Server 2008 o posterior del dominio ($($Baseline.Date.ToString('dd/MM/yyyy')))"
+    }
+    elseif ($CheckOrigin) {
+        $coexistence = 'cuando aún podía haber DCs anteriores a Windows Server 2008'
+        try {
+            $params = @{ ErrorAction = 'Stop' }
+            if ($Server) { $params.Server = $Server }
+            $meta = Get-ADReplicationAttributeMetadata -Object $Account.DistinguishedName -Properties unicodePwd @params |
+                Where-Object { $_.AttributeName -eq 'unicodePwd' } | Select-Object -First 1
+            $dsaDn = "$($meta.LastOriginatingChangeDirectoryServerIdentity)"
+            if (-not $dsaDn) {
+                # También con un DC ya retirado: en 2012 R2 (probado) los metadatos no traen su NTDS Settings eliminado ('ADEL:')
+                $state.State = 'Doubt'; $state.Short = 'dudoso (DC de origen desconocido o retirado)'
+                $state.Reason = "contraseña del $setDate, $coexistence, y no se sabe en qué DC se cambió (puede que ya no exista)"
+            }
+            elseif ($dsaDn -match 'ADEL:') {
+                # DC ya retirado: su NTDS Settings está eliminado ('\0ADEL:' en el nombre) y no se sabe qué versión tenía
+                $dcName = (($dsaDn -split '(?<!\\),')[1]) -replace '^CN=', '' -replace '\\0ADEL:.*$', ''
+                $state.State = 'Doubt'; $state.Short = "dudoso (cambiada en $dcName, ya retirado)"
+                $state.Reason = "contraseña del $setDate, cambiada en $dcName, un DC ya retirado, ${coexistence}: no se puede saber qué versión tenía"
+            }
+            else {
+                $dsa = Get-AesDsaInfo -DsaDn $dsaDn -Server $Server
+                if ($dsa.Level -lt 3) {
+                    $state.State = 'No'; $state.Short = "NO (cambiada en $($dsa.Name), anterior a 2008)"
+                    $state.Reason = "contraseña del $setDate, cambiada en $($dsa.Name), un DC anterior a Windows Server 2008"
+                }
+                elseif ($dsa.LevelSince -and $Account.PasswordLastSet -lt $dsa.LevelSince) {
+                    # El DC cambió de nivel después: pudo ser un DC 2003 actualizado más tarde
+                    $state.State = 'Doubt'; $state.Short = "dudoso (cambiada en $($dsa.Name) antes de actualizarlo)"
+                    $state.Reason = "contraseña del $setDate, cambiada en $($dsa.Name), que se actualizó de versión después ($($dsa.LevelSince.ToString('dd/MM/yyyy'))): no se sabe si entonces era anterior a Windows Server 2008"
+                }
+            }
+        }
+        catch {
+            Write-Log INFO "No se pudo leer en qué DC se cambió la contraseña de '$($Account.SamAccountName)': $($_.Exception.Message)"
+            $state.State = 'Doubt'; $state.Short = 'dudoso (DC de origen sin leer)'
+            $state.Reason = "contraseña del $setDate, $coexistence, y no se pudo leer en qué DC se cambió"
+        }
+    }
+    else {
+        $state.State = 'Doubt'; $state.Short = 'dudoso (sin comprobar el DC)'
+        $state.Reason = "contraseña del $setDate, de cuando aún podía haber DCs anteriores a Windows Server 2008; no se ha comprobado en qué DC se cambió"
+    }
+    $accountSid = "$($Account.SID)"
+    if ($accountSid -and $script:AesRegenerated.ContainsKey($accountSid)) {
+        # Regeneradas en esta sesión con la opción 11
+        $state.State = 'Yes'; $state.Short = 'sí'; $state.Reason = $null
+    }
+    elseif ($state.State -eq 'Yes' -and -not $IsKrbtgt -and @($Account.SIDHistory | Where-Object { $_ }).Count -gt 0 -and $Account.whenCreated -and
+            $Account.PasswordLastSet -and $Account.PasswordLastSet -le $Account.whenCreated.AddDays($script:AesMigrationDays)) {
+        # Cuenta migrada desde otro dominio cuya contraseña es de la época de la migración: pudo llegar copiada, sin claves AES
+        $state.State = 'Doubt'; $state.Short = 'dudoso (cuenta migrada de otro dominio)'
+        $state.Reason = "cuenta migrada desde otro dominio (tiene sIDHistory) y su contraseña, del $setDate, es de la época de la migración (cuenta creada aquí el $($Account.whenCreated.ToString('dd/MM/yyyy'))): si se copió con la cuenta, no tiene claves AES"
+    }
+    return $state
+}
+
+# Claves AES de la cuenta que ejecuta el script y de krbtgt del dominio de este equipo (cabecera del menú y avisos del
+# arranque). Se lee al arrancar y otra vez después de regenerar las claves.
+function Update-SessionAesStatus {
+    $context = Get-RunContext
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $unknown = { param([string]$Text) [PSCustomObject]@{ Name = $null; DistinguishedName = $null; PasswordLastSet = $null; State = 'Unknown'; Short = 'sin comprobar'; Reason = $Text; Rc4Only = $false } }
+    $status = [PSCustomObject]@{ UserName = $identity.Name; UserSid = $identity.User.Value; UserInLocalDomain = $false; User = $null; Krbtgt = $null }
+    $properties = @('PasswordLastSet', 'msDS-SupportedEncryptionTypes', 'SIDHistory', 'whenCreated')
+    # En un DC, contra el propio DC: es donde se regeneran las claves y lo primero que verá el cambio
+    $local = @{ ErrorAction = 'Stop' }
+    if ($context.IsDC) { $local.Server = $context.Computer }
+    $domainSid = $null
+    try {
+        $domainSid = (Get-ADDomain @local).DomainSID.Value
+        $userDomainSid = "$($identity.User.AccountDomainSid)"
+        if ($userDomainSid -eq $domainSid) {
+            $status.UserInLocalDomain = $true
+            $userParams = $local
+        }
+        elseif ($env:USERDNSDOMAIN -and $userDomainSid) {
+            # Cuenta de otro dominio del bosque: se lee en su dominio. Antes se comprueba que responde: con sus DCs
+            # apagados o su DNS inaccesible, la consulta esperaría unos 40 s en cada arranque
+            if (-not (Test-TcpPort -ComputerName $env:USERDNSDOMAIN -Port 9389)) { throw "su dominio ($env:USERDNSDOMAIN) no responde por ADWS (9389)" }
+            $userParams = @{ ErrorAction = 'Stop'; Server = $env:USERDNSDOMAIN }
+        }
+        else { $userParams = $null }
+        if ($userParams) {
+            $account = Get-ADUser -Identity $identity.User.Value -Properties $properties @userParams
+            $baseline = Get-AesKeyBaseline -DomainSid $userDomainSid -Server $userParams.Server
+            $status.User = Get-AccountAesKeyState -Account $account -Baseline $baseline -Server $userParams.Server -CheckOrigin
+        }
+        else { $status.User = & $unknown 'no es una cuenta de dominio' }
+    }
+    catch {
+        $message = if ($_.Exception) { $_.Exception.Message } else { "$_" }
+        $status.User = & $unknown "no se pudo leer la cuenta: $message"
+        Write-Log AVISO "Claves AES: no se pudo leer la cuenta '$($identity.Name)': $message"
+    }
+    try {
+        if (-not $domainSid) { throw 'no se pudo leer el dominio de este equipo' }
+        $krbtgt = Get-ADUser -Identity "$domainSid-502" -Properties $properties @local
+        $status.Krbtgt = Get-AccountAesKeyState -Account $krbtgt -Baseline (Get-AesKeyBaseline -DomainSid $domainSid -Server $local.Server) -Server $local.Server -CheckOrigin -IsKrbtgt
+    }
+    catch {
+        $message = if ($_.Exception) { $_.Exception.Message } else { "$_" }
+        $status.Krbtgt = & $unknown "no se pudo leer krbtgt: $message"
+        Write-Log AVISO "Claves AES: no se pudo leer krbtgt: $message"
+    }
+    Write-Log INFO ("Claves AES: {0} = {1}{2} | krbtgt = {3}{4}" -f $status.UserName, $status.User.State, $(if ($status.User.Reason) { " ($($status.User.Reason))" }),
+        $status.Krbtgt.State, $(if ($status.Krbtgt.Reason) { " ($($status.Krbtgt.Reason))" }))
+    $script:AesStatus = $status
+    return $status
+}
+
+# Línea de la cabecera del menú: "Claves AES (login en DCs actualizados): DOMINIO\usuario sí | krbtgt sí". El resultado de cada
+# cuenta, con un color que se vea de un vistazo: 'sí' en verde, 'NO' en blanco sobre rojo, 'dudoso' en negro sobre
+# amarillo (como la opción 11) y 'sin comprobar' en gris.
+function Show-AesHeaderLine {
+    $status = $script:AesStatus
+    if (-not $status) { return }
+    # krbtgt en una segunda línea alineada: en la ventana estándar (100 columnas), con el nombre de la cuenta y la fecha,
+    # una sola línea se cortaría
+    $label = ' Claves AES (login en DCs actualizados):'
+    # Si la cuenta y su resultado no caben junto a la etiqueta (nombres de dominio largos), cada cuenta va en su línea
+    $width = 120
+    try { if ($Host.UI.RawUI.BufferSize.Width -gt 0) { $width = $Host.UI.RawUI.BufferSize.Width } } catch { }
+    $userText = if ($status.User) { $status.User.Short } else { 'sin comprobar' }
+    $fits = ($label.Length + $status.UserName.Length + $userText.Length + 5) -lt $width
+    $indent = if ($fits) { ' ' * $label.Length } else { '  ' }
+    Write-Host $label -NoNewline -ForegroundColor DarkGray
+    if (-not $fits) { Write-Host ''; Write-Host $indent -NoNewline }
+    Write-AesHeaderState -Name $status.UserName -State $status.User
+    Write-Host ''
+    Write-Host $indent -NoNewline
+    Write-AesHeaderState -Name 'krbtgt' -State $status.Krbtgt
+    Write-Host ''
+}
+
+function Write-AesHeaderState {
+    param([string]$Name, $State)
+    Write-Host " $Name " -NoNewline -ForegroundColor Gray
+    $text = if ($State) { $State.Short } else { 'sin comprobar' }
+    switch ($(if ($State) { $State.State } else { 'Unknown' })) {
+        'Yes' { Write-Host $text -NoNewline -ForegroundColor Green }
+        'No' { Write-Host " $text " -NoNewline -ForegroundColor White -BackgroundColor DarkRed }
+        'Doubt' { Write-Host " $text " -NoNewline -ForegroundColor Black -BackgroundColor Yellow }
+        default { Write-Host $text -NoNewline -ForegroundColor DarkGray }
+    }
+}
+
+# Cómo regenerar las claves de krbtgt. El script no lo hace: afecta a los tickets de todo el dominio.
+function Show-KrbtgtAesGuidance {
+    param([string]$Reason, [int]$Indent = 0, [switch]$Doubt)
+    $pad = ' ' * $Indent
+    if ($Doubt) {
+        Write-Host "${pad}AVISO: no se puede asegurar que la cuenta krbtgt de este dominio tenga claves AES: $Reason." -ForegroundColor Yellow
+        Write-Host "${pad}       Ante la duda, conviene restablecerla una vez: es seguro si se hace una sola vez y la replicación funciona." -ForegroundColor Yellow
+    }
+    else {
+        Write-Host "${pad}AVISO: la cuenta krbtgt de este dominio no tiene claves AES: $Reason." -ForegroundColor Yellow
+    }
+    Write-Host "${pad}       krbtgt cifra los tickets de inicio de sesión de todo el dominio: un DC con Windows Server 2025 no podrá" -ForegroundColor Yellow
+    Write-Host "${pad}       emitirlos y fallará el inicio de sesión de todas las cuentas. Corrígelo antes de promover un DC 2025:" -ForegroundColor Yellow
+    Write-Host "${pad}        1. Comprueba que la replicación funciona (opción 1 del menú, en un DC con Windows Server 2016 o posterior)."
+    Write-Host "${pad}        2. Restablece la contraseña de krbtgt UNA vez, en un DC escribible con Windows Server 2008 o posterior (este,"
+    Write-Host "${pad}           si no es un RODC): Usuarios y equipos de Active Directory > Ver >"
+    Write-Host "${pad}           Características avanzadas > Users > krbtgt > Restablecer contraseña. Lo que escribas da igual: AD pone una"
+    Write-Host "${pad}           contraseña aleatoria y genera sus claves AES."
+    Write-Host "${pad}        3. Espera a que el cambio replique a todos los DCs y repite esta comprobación."
+    Write-Host "${pad}        No la restablezcas una segunda vez antes de 10 horas: invalidaría los tickets en vigor y fallarían inicios de sesión"
+    Write-Host "${pad}        en todo el dominio. El script no lo hace por ti por eso mismo."
+    Write-Host "${pad}       Manual de Microsoft: $script:AesKrbtgtManualUrl" -ForegroundColor DarkCyan
+    Write-Log AVISO "krbtgt $(if ($Doubt) { 'puede no tener' } else { 'no tiene' }) claves AES ($Reason): se muestra el procedimiento para restablecerla."
+}
+
+# Si la cuenta que ejecuta el script necesita regenerar sus claves AES, también si es dudoso (opción 11 del menú, solo
+# visible entonces)
+function Test-AesRegenerationNeeded {
+    return [bool]($script:AesStatus -and $script:AesStatus.User -and $script:AesStatus.User.State -in 'No', 'Doubt')
+}
+
+# Por qué no se pueden regenerar desde aquí las claves de la cuenta que ejecuta el script; $null si se puede.
+# Solo en un DC escribible: el restablecimiento se hace en este DC, que sí genera las claves AES (el script solo se
+# ejecuta en Windows Server 2012 o posterior). Desde otro equipo podría ir a un DC antiguo del dominio, que no las genera.
+function Get-AesRegenerationBlocker {
+    $context = Get-RunContext
+    if (-not $script:AesStatus.UserInLocalDomain) { return 'tu cuenta es de otro dominio: ejecuta el script en un DC escribible de ese dominio' }
+    if (-not $context.IsWritableDC) { return 'hay que hacerlo en un DC escribible' }
+    if (-not ($context.DomainAdmin -or $context.EnterpriseAdmin)) { return "hace falta pertenecer a 'Domain Admins'" }
+    return $null
+}
+
+# Opción 11: regenera las claves AES de la cuenta que ejecuta el script volviendo a poner su misma contraseña en este DC.
+# Antes comprueba la contraseña contra este DC: si no es la actual, la cuenta no se toca, así que un error al teclear no
+# puede cambiarla. Es un restablecimiento hecho por un administrador: no se aplica el historial de contraseñas, pero sí
+# la longitud y la complejidad de la directiva actual. Funciona en modo limitado (Windows Server 2012 R2, PowerShell 4.0).
+# Devuelve $true si se han regenerado.
+function Invoke-AesKeyRegeneration {
+    Write-Host ""
+    Write-Host "=== Regenerar las claves AES de tu cuenta (login en DCs actualizados) ===" -ForegroundColor Cyan
+    Write-Log INFO "Inicio de la tarea: regenerar las claves AES de la cuenta que ejecuta el script."
+    $status = $script:AesStatus
+    $context = Get-RunContext
+    if (-not (Test-AesRegenerationNeeded)) {
+        Write-Host "Tu cuenta ya tiene claves AES: no hay nada que regenerar." -ForegroundColor Green
+        return $false
+    }
+    $stateText = if ($status.User.State -eq 'Doubt') { 'No se puede asegurar que tenga claves AES' } else { 'Sin claves AES' }
+    Write-Host "Cuenta: $($status.UserName). $($stateText): $($status.User.Reason)." -ForegroundColor Yellow
+    $blocker = Get-AesRegenerationBlocker
+    if ($blocker) {
+        Write-Host "No se pueden regenerar desde aquí: $blocker." -ForegroundColor Red
+        Write-Host "Alternativa: cambia la contraseña por una nueva en un DC con Windows Server 2008 o posterior (también genera las claves AES)." -ForegroundColor Yellow
+        Write-Log FALLO "Claves AES de '$($status.UserName)' no regeneradas: $blocker."
+        return $false
+    }
+    $server = $context.Computer
+    Write-Host ""
+    Write-Host "Se regeneran sin cambiar la contraseña: se pide la actual, se comprueba contra este DC ($server) y se vuelve a"
+    Write-Host "poner la misma. El DC genera entonces las claves AES."
+    Write-Host " - Los servicios, tareas y sesiones que usen la cuenta no se ven afectados: la contraseña es la misma."
+    Write-Host " - Solo cambia la fecha de la contraseña: su caducidad vuelve a contar desde hoy."
+    Write-Host " - Si la contraseña no cumple la directiva actual (longitud, complejidad), no se puede volver a poner: habrá que cambiarla."
+    Write-Host ""
+    if (-not (Read-YesNo "¿Regenerar las claves AES de tu cuenta ($($status.UserName)) con la misma contraseña?")) {
+        Write-Log INFO "El operador decidió no regenerar las claves AES de '$($status.UserName)'."
+        return $false
+    }
+
+    Add-Type -AssemblyName System.DirectoryServices.AccountManagement
+    $valid = $false
+    $secure = $null
+    for ($attempt = 1; $attempt -le 3 -and -not $valid; $attempt++) {
+        $secure = Read-Host "Contraseña actual de $($status.UserName) (Enter sin escribir nada = cancelar)" -AsSecureString
+        if ($secure.Length -eq 0) { break }
+        $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+        try {
+            $principalContext = New-Object System.DirectoryServices.AccountManagement.PrincipalContext([System.DirectoryServices.AccountManagement.ContextType]::Domain, $server)
+            try { $valid = $principalContext.ValidateCredentials($status.User.Name, [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)) }
+            finally { $principalContext.Dispose() }
+        }
+        catch {
+            Write-Host "ERROR: no se pudo comprobar la contraseña contra $($server): $($_.Exception.Message)" -ForegroundColor Red
+            Write-Log ERROR "Claves AES: no se pudo comprobar la contraseña de '$($status.UserName)' contra $($server): $($_.Exception.Message)"
+            return $false
+        }
+        finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+        if (-not $valid) {
+            Write-Host "No es la contraseña actual de la cuenta (intento $attempt de 3; cada intento fallido cuenta para el bloqueo de la cuenta)." -ForegroundColor Red
+            Write-Log AVISO "Claves AES: la contraseña introducida para '$($status.UserName)' no es la actual (intento $attempt de 3)."
+        }
+    }
+    if (-not $valid) {
+        Write-Host "No se han regenerado las claves AES." -ForegroundColor Yellow
+        Write-Log INFO "Claves AES de '$($status.UserName)': regeneración cancelada (contraseña no comprobada)."
+        return $false
+    }
+
+    try {
+        Write-Log ACCION "Restableciendo la contraseña de '$($status.UserName)' con su mismo valor en $server para generar sus claves AES (el valor no se registra)."
+        Set-ADAccountPassword -Identity $status.UserSid -Server $server -Reset -NewPassword $secure -ErrorAction Stop
+    }
+    catch {
+        if ($_.Exception.GetType().Name -eq 'ADPasswordComplexityException') {
+            Write-Host "La directiva de contraseñas actual no admite esta contraseña (longitud, complejidad o historial): no se puede volver a poner." -ForegroundColor Red
+            Write-Host "Cámbiala por una nueva que la cumpla, en este DC (Ctrl+Alt+Supr > Cambiar una contraseña): también genera las claves AES." -ForegroundColor Red
+        }
+        else {
+            Write-Host "ERROR al restablecer la contraseña: $($_.Exception.Message)" -ForegroundColor Red
+        }
+        Write-Log ERROR "Claves AES: no se pudo restablecer la contraseña de '$($status.UserName)' con su mismo valor: $($_.Exception.Message)"
+        return $false
+    }
+    finally { $secure = $null }
+    $script:AesRegenerated[$status.UserSid] = $true
+    Add-SessionChange "Claves AES de '$($status.UserName)' regeneradas en $server (misma contraseña; cambia solo su fecha)."
+    $status = Update-SessionAesStatus
+    if ($status.User.State -eq 'Yes') {
+        Write-Status OK "claves AES generadas para $($status.UserName) en $server (misma contraseña). La opción 11 desaparece del menú." -Indent 0
+    }
+    else {
+        Write-Status AVISO "contraseña restablecida, pero la comprobación aún no la da por buena ($($status.User.Reason))." -Indent 0
+    }
+    Write-Status INFO "Llegarán a los demás DCs con la replicación: compruébala antes de iniciar sesión en un DC actualizado (por ejemplo, un Windows Server 2025 nuevo)."
+    Write-Status INFO "Las sesiones ya abiertas siguen con sus tickets anteriores hasta que se cierren."
+    return $true
+}
+
+# Texto que remite a la opción 11, o explica por qué no se puede usar aquí
+function Get-AesRegenerationHint {
+    $blocker = Get-AesRegenerationBlocker
+    if ($blocker) { return "No se pueden regenerar desde aquí ($blocker): cambia la contraseña en un DC con Windows Server 2008 o posterior." }
+    return 'Regenéralas sin cambiar la contraseña con la opción 11 del menú (resaltada).'
+}
+
+# Avisos del arranque sobre las claves AES (debajo de los del contexto). Devuelve $true si ha mostrado alguno.
+function Show-AesStartupWarnings {
+    $status = $script:AesStatus
+    if (-not $status) { return $false }
+    $shown = $false
+    if ($status.User -and $status.User.State -eq 'No') {
+        $shown = $true
+        Write-Host ""
+        Write-Host "AVISO: tu cuenta ($($status.UserName)) no tiene claves AES: $($status.User.Reason)." -ForegroundColor Yellow
+        Write-Host "       Los DCs actualizados desde julio de 2026 no aceptan RC4: no podrás iniciar sesión en ellos aunque la contraseña sea correcta." -ForegroundColor Yellow
+        Write-Host "       $(Get-AesRegenerationHint)" -ForegroundColor Yellow
+        Write-Log AVISO "La cuenta '$($status.UserName)' no tiene claves AES: $($status.User.Reason)."
+    }
+    elseif ($status.User -and $status.User.State -eq 'Doubt') {
+        $shown = $true
+        Write-Host ""
+        Write-Host "AVISO: no se puede asegurar que tu cuenta ($($status.UserName)) tenga claves AES: $($status.User.Reason)." -ForegroundColor Yellow
+        Write-Host "       Si no las tiene, no podrás iniciar sesión en los DCs actualizados desde julio de 2026. Ante la duda, regenéralas: no cambia la contraseña." -ForegroundColor Yellow
+        Write-Host "       $(Get-AesRegenerationHint)" -ForegroundColor Yellow
+        Write-Log AVISO "No se puede asegurar que la cuenta '$($status.UserName)' tenga claves AES: $($status.User.Reason)."
+    }
+    if ($status.Krbtgt -and $status.Krbtgt.State -in 'No', 'Doubt') {
+        $shown = $true
+        Write-Host ""
+        Show-KrbtgtAesGuidance -Reason $status.Krbtgt.Reason -Doubt:($status.Krbtgt.State -eq 'Doubt')
+    }
+    return $shown
+}
+
+# Cuentas del dominio de este equipo sin claves AES o dudosas, para las opciones 7 y 9. krbtgt, el Administrador
+# integrado y las cuentas privilegiadas se revisan siempre por el DC donde se cambió su contraseña. El resto de cuentas
+# habilitadas, también si las de la época de convivencia con DCs anteriores a 2008 son como mucho $MaxOriginChecks (una
+# consulta por cuenta); si son más, solo por la fecha y quedan como dudosas.
+# -Users y -PrivilegedDNs: si quien llama ya los tiene (opción 7); si no, se leen aquí.
+function Get-AesKeyReport {
+    param($Users, $PrivilegedDNs, [int]$MaxOriginChecks = 500)
+    $context = Get-RunContext
+    $params = @{ ErrorAction = 'Stop' }
+    if ($context.IsDC) { $params.Server = $context.Computer }
+    $domain = Get-ADDomain @params
+    $sid = $domain.DomainSID.Value
+    $baseline = Get-AesKeyBaseline -DomainSid $sid -Server $params.Server
+    $properties = @('PasswordLastSet', 'msDS-SupportedEncryptionTypes', 'userAccountControl', 'SIDHistory', 'whenCreated')
+    if (-not $Users) {
+        # Sin las cuentas de confianza entre dominios (INTERDOMAIN_TRUST_ACCOUNT, 0x800): las gestiona Windows
+        $Users = @(Get-ADUser -Filter 'Enabled -eq $true' -Properties $properties @params | Where-Object { -not ($_.userAccountControl -band 0x800) })
+    }
+    $privilegedFailures = New-Object System.Collections.Generic.List[string]
+    if (-not $PrivilegedDNs) {
+        $isForestRoot = (Get-ADForest @params).RootDomain -eq $domain.DNSRoot
+        $groups = Get-PrivilegedGroupSet -Domain $domain -IsForestRoot $isForestRoot
+        $PrivilegedDNs = Get-RecursiveUserDNs -GroupSids @($groups.Values | ForEach-Object { $_.SID.Value }) -Failures $privilegedFailures
+    }
+    $report = [PSCustomObject]@{
+        Baseline           = $baseline
+        Krbtgt             = $null
+        Privileged         = New-Object System.Collections.Generic.List[object]
+        PrivilegedDoubt    = New-Object System.Collections.Generic.List[object]
+        Others             = New-Object System.Collections.Generic.List[object]
+        OthersDoubt        = New-Object System.Collections.Generic.List[object]
+        OriginChecked      = $true
+        Rc4Only            = New-Object System.Collections.Generic.List[string]
+        PrivilegedFailures = $privilegedFailures
+        OldDcs             = @()
+    }
+    $krbtgt = Get-ADUser -Identity "$sid-502" -Properties $properties @params
+    $report.Krbtgt = Get-AccountAesKeyState -Account $krbtgt -Baseline $baseline -Server $params.Server -CheckOrigin -IsKrbtgt
+    # Cuentas de la época de convivencia: las únicas en las que importa en qué DC se cambió la contraseña
+    $inWindow = @($Users | Where-Object { $_.PasswordLastSet -and $baseline.Date -and $_.PasswordLastSet -ge $baseline.Date -and
+        -not ($baseline.Cutoff -and $_.PasswordLastSet -ge $baseline.Cutoff) }).Count
+    $report.OriginChecked = $inWindow -le $MaxOriginChecks
+    if ($inWindow -gt 0) {
+        $checkText = if ($report.OriginChecked) { "las $inWindow contraseñas" } else { "las contraseñas privilegiadas (hay $inWindow, demasiadas para revisarlas todas: el resto queda como dudoso)" }
+        Write-Host "  Revisando en qué DC se cambiaron $checkText de la época de convivencia con DCs anteriores a 2008..." -ForegroundColor DarkGray
+    }
+    foreach ($user in $Users) {
+        $important = $PrivilegedDNs.Contains($user.DistinguishedName) -or "$($user.SID)" -eq "$sid-500"
+        $state = Get-AccountAesKeyState -Account $user -Baseline $baseline -Server $params.Server -CheckOrigin:($important -or $report.OriginChecked)
+        if ($state.Rc4Only) { $report.Rc4Only.Add($user.SamAccountName) }
+        switch ($state.State) {
+            'No' { if ($important) { $report.Privileged.Add($state) } else { $report.Others.Add($state) } }
+            'Doubt' { if ($important) { $report.PrivilegedDoubt.Add($state) } else { $report.OthersDoubt.Add($state) } }
+        }
+    }
+    # DCs de este dominio anteriores a Windows Server 2008: las contraseñas que se cambien en ellos no tendrán claves AES
+    try {
+        $configNC = (Get-ADRootDSE @params).configurationNamingContext
+        $report.OldDcs = @(Get-ADObject -SearchBase "CN=Sites,$configNC" -LDAPFilter '(objectClass=nTDSDSA)' -Properties 'msDS-Behavior-Version', 'msDS-HasDomainNCs', 'hasMasterNCs' @params |
+            Where-Object { [int]$_.'msDS-Behavior-Version' -lt 3 -and (@($_.'msDS-HasDomainNCs') + @($_.hasMasterNCs)) -contains $domain.DistinguishedName } |
+            ForEach-Object { (($_.DistinguishedName -split '(?<!\\),')[1]) -replace '^CN=', '' })
+    }
+    catch {
+        Write-Log INFO "No se pudieron leer los DCs anteriores a Windows Server 2008: $($_.Exception.Message)"
+    }
+    Write-Log INFO ("Claves AES: krbtgt = {0} | privilegiadas sin claves: {1}, dudosas: {2} | otras sin claves: {3}, dudosas: {4} | solo RC4/DES: {5} | DCs anteriores a 2008: {6}" -f
+        $report.Krbtgt.State, $report.Privileged.Count, $report.PrivilegedDoubt.Count, $report.Others.Count, $report.OthersDoubt.Count, $report.Rc4Only.Count,
+        $(if ($report.OldDcs) { $report.OldDcs -join ', ' } else { 'ninguno' }))
+    return $report
+}
+
+# Texto de una lista de cuentas sin claves AES: 'usuario (contraseña del dd/MM/yyyy)', hasta $Max
+function Format-AesAccountList {
+    param($States, [int]$Max = 8)
+    $items = @($States | Sort-Object Name | ForEach-Object { if ($_.PasswordLastSet) { "$($_.Name) ($($_.PasswordLastSet.ToString('dd/MM/yyyy')))" } else { $_.Name } })
+    if ($items.Count -le $Max) { return ($items -join ', ') }
+    return (($items[0..($Max - 1)] -join ', ') + " y $($items.Count - $Max) más")
 }
 
 # ============================================================
@@ -1370,7 +1937,7 @@ function Test-DCHealth {
             # $bulkSpreadMinutes de diferencia. Un DC que aún está arrancando puede no contestar por WinRM (p. ej., sin el
             # KDC de su dominio): basta con este DC y al menos otro.
             $bulkSpreadMinutes = 10
-            if ($bootAges.Count -ge 2 -and $bootAges.ContainsKey($localForBoot) -and $oldestBoot -lt $bulkStartMinutes -and
+            if ($bootAges.Count -ge 2 -and $localForBoot -and $bootAges.ContainsKey($localForBoot) -and $oldestBoot -lt $bulkStartMinutes -and
                 ($oldestBoot - $newestBoot) -le $bulkSpreadMinutes) {
                 $result.BulkStart = $true
                 $codes = @($connectionFailures | ForEach-Object { $_.Code } | Where-Object { $_ } | Sort-Object -Unique)
@@ -1452,15 +2019,22 @@ function Test-DCHealth {
         Write-Log AVISO "No se pudo determinar el emulador PDC o el nombre de este equipo para medir el desfase horario."
     }
     elseif ($pdc -eq $localFqdn) {
-        $source = ([string](& w32tm /query /source 2>&1 | Select-Object -First 1)).Trim()
+        $timeSource = Get-TimeSource
+        $source = $timeSource.Source
         $sourceHost = ($source -split '[,\s]')[0]
         # El PDC del dominio raíz toma la hora de un NTP externo; el de un dominio secundario, de un DC del dominio superior
         $isRootDomain = -not $domainInfo -or -not $forestInfo -or $domainInfo.DNSRoot -eq $forestInfo.RootDomain
         $expectedSource = if ($isRootDomain) { 'debería ser un NTP externo fiable' } else { "debería tomarla de un DC del dominio superior ($($domainInfo.ParentDomain)) por la jerarquía" }
         # Un DC de este mismo dominio como fuente: la jerarquía está invertida (suele pasar tras traspasar el rol PDC)
         $sourceIsDomainDc = @($dcs | Where-Object { $_ -ne $localFqdn -and $_ -eq $sourceHost }).Count -gt 0
+        if ($timeSource.Error) {
+            $result.Warnings.Add("Este DC es el emulador PDC y no se pudo leer su fuente horaria (w32tm: $($timeSource.Error)). Comprueba que el servicio Hora de Windows (w32time) está en marcha.")
+            Write-Host "  AVISO: este DC es el emulador PDC y no se pudo leer su fuente horaria (w32tm: $($timeSource.Error))." -ForegroundColor Yellow
+            Write-Host "         Comprueba que el servicio Hora de Windows (w32time) está en marcha." -ForegroundColor Yellow
+            Write-Log AVISO $result.Warnings[$result.Warnings.Count - 1]
+        }
         # Reloj local o proveedor de Hyper-V: el PDC no tiene una referencia externa
-        if ($source -match 'Local CMOS Clock|Free-running System Clock|VM IC Time') {
+        elseif ($source -match 'Local CMOS Clock|Free-running System Clock|VM IC Time') {
             $result.Warnings.Add("Este DC es el emulador PDC y toma la hora de '$source': $expectedSource (opción 6 del menú).")
             Write-Host "  AVISO: este DC es el emulador PDC. Fuente horaria: '$source' ($expectedSource, opción 6 del menú)." -ForegroundColor Yellow
             Write-Log AVISO $result.Warnings[$result.Warnings.Count - 1]
@@ -1722,14 +2296,17 @@ function Enable-ADRecycleBinTask {
         $null = $rootDse.Put('enableOptionalFeature', "CN=Partitions,$($state.ConfigNC):$($state.Feature.FeatureGUID)")
         $null = $rootDse.SetInfo()
         Write-Log OK "Operación de habilitación aceptada por $namingMaster."
+        # El cambio ya está hecho: se anota antes de consultar, para que un fallo de la consulta no lo deje sin anotar
+        Add-SessionChange "Papelera de Reciclaje habilitada en el bosque $($forest.Name) (en $namingMaster)."
 
-        # La operación queda registrada al momento, pero la característica puede tardar en figurar como activa
+        # La operación queda registrada al momento, pero la característica puede tardar en figurar como activa.
+        # Un error al consultar no cambia el resultado: se sigue con el último estado leído.
         $deadline = (Get-Date).AddSeconds(60)
         do {
             Start-Sleep -Seconds 3
-            $state = Get-RecycleBinState -Server $namingMaster -UseLdap:$useLdap
+            try { $state = Get-RecycleBinState -Server $namingMaster -UseLdap:$useLdap }
+            catch { Write-Log INFO "No se pudo consultar el estado de la Papelera tras habilitarla: $($_.Exception.Message)" }
         } until ($state.Active -or (Get-Date) -gt $deadline)
-        Add-SessionChange "Papelera de Reciclaje habilitada en el bosque $($forest.Name) (en $namingMaster)."
         if ($state.Active) {
             Write-Host "Papelera de Reciclaje habilitada correctamente en el bosque $($forest.Name) (en $namingMaster)." -ForegroundColor Green
             Write-Log OK "Papelera de Reciclaje habilitada y activa en el bosque $($forest.Name) (en $namingMaster)."
@@ -2417,10 +2994,11 @@ function Get-OtherDomainDcAddresses {
     return $map
 }
 
-# Comprueba el PTR de una IP en el DNS local y, si falta, ofrece registrarlo con ipconfig /registerdns
+# Comprueba el PTR de una IP en el DNS local y, si falta, ofrece registrarlo con ipconfig /registerdns.
+# -Server: dirección en la que atiende el DNS de este DC (127.0.0.1 salvo que no escuche ahí).
 function Test-PtrRecord {
-    param([Parameter(Mandatory)][string]$IPAddress)
-    $ptr = @(Resolve-DnsName -Name $IPAddress -Type PTR -Server 127.0.0.1 -DnsOnly -ErrorAction SilentlyContinue | Where-Object { $_.Type -eq 'PTR' })
+    param([Parameter(Mandatory)][string]$IPAddress, [string]$Server = '127.0.0.1')
+    $ptr = @(Resolve-DnsName -Name $IPAddress -Type PTR -Server $Server -DnsOnly -ErrorAction SilentlyContinue | Where-Object { $_.Type -eq 'PTR' })
     if ($ptr) {
         Write-Status OK "PTR de $IPAddress -> $($ptr.NameHost -join ', ')"
         return
@@ -2436,7 +3014,7 @@ function Test-PtrRecord {
     # El registro es asíncrono y puede hacerse en otro DC; se espera hasta 30 s a que aparezca aquí
     for ($i = 0; $i -lt 6 -and -not $ptr; $i++) {
         Start-Sleep -Seconds 5
-        $ptr = @(Resolve-DnsName -Name $IPAddress -Type PTR -Server 127.0.0.1 -DnsOnly -ErrorAction SilentlyContinue | Where-Object { $_.Type -eq 'PTR' })
+        $ptr = @(Resolve-DnsName -Name $IPAddress -Type PTR -Server $Server -DnsOnly -ErrorAction SilentlyContinue | Where-Object { $_.Type -eq 'PTR' })
     }
     if ($ptr) {
         Write-Status OK "PTR de $IPAddress registrado -> $($ptr.NameHost -join ', ')"
@@ -2484,6 +3062,26 @@ function Test-DnsConfiguration {
     $otherDcCount = @($allDcs | Where-Object { $_.HostName -ne $thisDc.HostName }).Count
     $adapters = @(Get-NetIPConfiguration | Where-Object { $_.IPv4Address -and $_.NetAdapter.Status -eq 'Up' })
 
+    # El módulo DnsServer viene con las herramientas de administración, no con el rol: un DC puede no ser servidor DNS
+    # (el DNS está en otros DCs o en otro producto). Entonces no hay reenviadores ni zonas locales que revisar, y los
+    # registros se consultan en un servidor DNS de las tarjetas de red. Además, el DNS local puede no escuchar en
+    # 127.0.0.1 (lista de direcciones restringida): se busca la dirección propia en la que atiende.
+    $dnsService = Get-Service -Name DNS -ErrorAction SilentlyContinue
+    $localDns = $dnsService -and $dnsService.Status -eq 'Running'
+    $dnsQueryServer = $null
+    if ($localDns) {
+        $dnsQueryServer = @('127.0.0.1') + $ownIPs | Where-Object { Test-TcpPort -ComputerName $_ -Port 53 -TimeoutMs 1000 } | Select-Object -First 1
+        if ($dnsQueryServer -and $dnsQueryServer -ne '127.0.0.1') {
+            Write-Status INFO "el servidor DNS de este DC no atiende en 127.0.0.1: los registros se consultan en $dnsQueryServer." -Indent 0
+        }
+    }
+    else {
+        $dnsServiceText = if ($dnsService) { "está '$($dnsService.Status)'" } else { 'no está instalado' }
+        Write-Status AVISO "el servicio Servidor DNS de este DC $($dnsServiceText): no se revisan reenviadores ni zonas, y los registros se consultan en el primer servidor DNS de las tarjetas de red que responda." -Indent 0
+    }
+    # Servidores DNS de las tarjetas que han respondido, por si el DNS no está en este DC
+    $respondingDnsServers = New-Object System.Collections.Generic.List[string]
+
     # --- 1. Servidores DNS de las tarjetas de red -------------------------
     Write-Host "`n[1/4] Servidores DNS configurados en las tarjetas de red" -ForegroundColor DarkCyan
     foreach ($adapter in $adapters) {
@@ -2492,13 +3090,24 @@ function Test-DnsConfiguration {
         Write-Log INFO "Interfaz '$($adapter.InterfaceAlias)' (IP: $($adapter.IPv4Address.IPAddress -join ', ')): servidores DNS = $($servers -join ', ')"
 
         if ($servers.Count -eq 0) {
-            Write-Status FALLO "no tiene servidores DNS configurados." -Indent 4
+            # Sin IPv4: puede tener solo DNS IPv6 (::1 es este DC). fec0:0:0:ffff::1-3 son los valores por defecto, no configurados.
+            $servers6 = @((Get-DnsClientServerAddress -InterfaceIndex $adapter.InterfaceIndex -AddressFamily IPv6 -ErrorAction SilentlyContinue).ServerAddresses |
+                Where-Object { $_ -and $_ -notlike 'fec0:0:0:ffff::*' })
+            if ($servers6.Count -gt 0) {
+                $selfText = if ($servers6 -contains '::1') { ' (::1 es este DC)' } else { '' }
+                Write-Status AVISO "solo tiene servidores DNS IPv6: $($servers6 -join ', ')$selfText. Esta comprobación revisa solo los IPv4; añade 127.0.0.1 y la IPv4 de otro DC para que el DC no dependa solo de IPv6." -Indent 4
+                Write-Log AVISO "Interfaz '$($adapter.InterfaceAlias)': solo servidores DNS IPv6 ($($servers6 -join ', '))."
+            }
+            else {
+                Write-Status FALLO "no tiene servidores DNS configurados." -Indent 4
+            }
             continue
         }
 
         $hasSelf = $false
         $hasExternal = $false
         $notResponding = New-Object System.Collections.Generic.List[int]
+        $negativeAnswer = @{}
         for ($i = 0; $i -lt $servers.Count; $i++) {
             $server = $servers[$i]
             $isDomainDns = $true
@@ -2525,11 +3134,23 @@ function Test-DnsConfiguration {
                 try {
                     Resolve-DnsName -Name "_ldap._tcp.dc._msdcs.$($domain.DNSRoot)" -Type SRV -Server $server -DnsOnly -QuickTimeout -ErrorAction Stop | Out-Null
                     $answer = " | responde ($($stopwatch.ElapsedMilliseconds) ms)"
+                    $respondingDnsServers.Add($server)
                 }
                 catch {
-                    $answer = ' | NO RESPONDE'; $color = 'Red'
+                    $color = 'Red'
                     $notResponding.Add($i)
-                    Write-Log AVISO "El servidor DNS $server ($kind) no responde: $($_.Exception.Message)"
+                    # 9001-9005 y 9501 (formato, fallo del servidor, no existe, no implementado, rechazada, sin registros):
+                    # el servidor contesta, pero no resuelve este dominio (p. ej., un DC de otro dominio sin reenvío hacia este)
+                    $code = $_.Exception.NativeErrorCode
+                    if (($code -ge 9001 -and $code -le 9005) -or $code -eq 9501) {
+                        $answer = ' | responde, pero NO RESUELVE este dominio'
+                        $negativeAnswer[$i] = $_.Exception.Message
+                        Write-Log AVISO "El servidor DNS $server ($kind) responde, pero no resuelve el dominio: $($_.Exception.Message)"
+                    }
+                    else {
+                        $answer = ' | NO RESPONDE'
+                        Write-Log AVISO "El servidor DNS $server ($kind) no responde: $($_.Exception.Message)"
+                    }
                 }
             }
             Write-Host ("    {0}. {1,-15} -> {2}{3}" -f ($i + 1), $server, $kind, $answer) -ForegroundColor $color
@@ -2563,20 +3184,25 @@ function Test-DnsConfiguration {
             # Si el que no responde es un DC: ¿está caído entero o solo su servicio DNS?
             $reason = @(foreach ($index in $notResponding) {
                 $server = $servers[$index]
-                if (& $isForestDc $server) {
+                if ($negativeAnswer.ContainsKey($index)) { "$server (responde, pero no resuelve este dominio: $($negativeAnswer[$index]))" }
+                elseif (& $isForestDc $server) {
                     if ((Get-DCReachability -ComputerName $server) -ne 'Down') { "$server (el DC responde, pero su servicio DNS no)" }
                     else { "$server (el DC no responde: apagado, sin red o bloqueado por un cortafuegos)" }
                 }
                 else { "$server (servicio DNS de este DC)" }
             })
             if ($notResponding.Count -ge $domainDnsCount) {
-                Write-Status FALLO "ningún servidor DNS de la lista responde: $($reason -join '; '). El DC no puede resolver nombres ni localizar otros DCs." -Indent 4
+                Write-Status FALLO "ningún servidor DNS de la lista resuelve este dominio: $($reason -join '; '). El DC no puede localizar otros DCs." -Indent 4
+            }
+            elseif ($negativeAnswer.ContainsKey(0)) {
+                # Una respuesta negativa se da por buena: el cliente DNS no pregunta al siguiente servidor
+                Write-Status FALLO "el servidor DNS preferido no resuelve este dominio: $($reason[0]). El cliente DNS da por buena esa respuesta y no pregunta a los siguientes: este DC no localiza los DCs de su dominio." -Indent 4
             }
             elseif ($notResponding -contains 0) {
                 Write-Status AVISO "el servidor DNS preferido no responde: $($reason[0]). Cada consulta espera a que falle antes de pasar al siguiente, lo que ralentiza replicación, Kerberos y Netlogon." -Indent 4
             }
             else {
-                Write-Status AVISO "no responde: $($reason -join '; '). Si falla el preferido, ese servidor no servirá de respaldo." -Indent 4
+                Write-Status AVISO "no sirven de respaldo: $($reason -join '; '). Si falla el preferido, este DC no podrá localizar los DCs de su dominio con ellos." -Indent 4
             }
         }
         if ($correct) {
@@ -2587,6 +3213,7 @@ function Test-DnsConfiguration {
     # --- 2. Reenviadores ---------------------------------------------------
     Write-Host "`n[2/4] Reenviadores del servidor DNS" -ForegroundColor DarkCyan
     try {
+        if (-not $localDns) { throw (New-Object System.InvalidOperationException 'sin servidor DNS local') }
         $forwarders = Get-DnsServerForwarder -ErrorAction Stop
         $forwarderIps = @($forwarders.IPAddress | ForEach-Object { "$_" })
 
@@ -2616,17 +3243,23 @@ function Test-DnsConfiguration {
         }
     }
     catch {
-        Write-Status FALLO "no se pudieron leer los reenviadores: $($_.Exception.Message)"
+        if (-not $localDns) { Write-Status INFO "no se revisan: el servicio Servidor DNS de este DC no está en marcha." }
+        else { Write-Status FALLO "no se pudieron leer los reenviadores: $($_.Exception.Message)" }
     }
 
     # --- 3. Zonas de búsqueda inversa --------------------------------------
     Write-Host "`n[3/4] Zonas de búsqueda inversa" -ForegroundColor DarkCyan
     $reverseZones = $null
-    try {
-        $reverseZones = @(Get-DnsServerZone -ErrorAction Stop | Where-Object { $_.IsReverseLookupZone -and -not $_.IsAutoCreated })
+    if (-not $localDns) {
+        Write-Status INFO "no se revisan: el servicio Servidor DNS de este DC no está en marcha. Compruébalas con la opción 5 en un DC con DNS."
     }
-    catch {
-        Write-Status FALLO "no se pudieron leer las zonas DNS: $($_.Exception.Message)"
+    else {
+        try {
+            $reverseZones = @(Get-DnsServerZone -ErrorAction Stop | Where-Object { $_.IsReverseLookupZone -and -not $_.IsAutoCreated })
+        }
+        catch {
+            Write-Status FALLO "no se pudieron leer las zonas DNS: $($_.Exception.Message)"
+        }
     }
 
     if ($null -ne $reverseZones) {
@@ -2652,9 +3285,10 @@ function Test-DnsConfiguration {
 
                 $justCreated = $false
                 $covering = $reverseZones |
-                    Where-Object { $zone24 -eq $_.ZoneName -or $zone24.EndsWith(".$($_.ZoneName)") } |
+                    Where-Object { $zone24 -eq $_.ZoneName -or $zone24 -like "*.$($_.ZoneName)" } |
                     Select-Object -First 1
-                $matchingZones = @($pendingZones | Where-Object { $zone24 -eq $_.Zone -or $zone24.EndsWith(".$($_.Zone)") })
+                # -like y no EndsWith, que distingue mayúsculas ('...IN-ADDR.ARPA')
+                $matchingZones = @($pendingZones | Where-Object { $zone24 -eq $_.Zone -or $zone24 -like "*.$($_.Zone)" })
                 # Si está en AD y en otro DC, se informa de AD: es lo que queda más cerca de cargarse aquí
                 $pendingZone = $matchingZones | Where-Object { $_.Source -ne 'OtherDomain' } |
                     Sort-Object { $_.Source -ne 'AD' } |
@@ -2726,7 +3360,8 @@ function Test-DnsConfiguration {
                 }
 
                 if ($covering) {
-                    Test-PtrRecord -IPAddress $address.IPAddress
+                    if ($dnsQueryServer) { Test-PtrRecord -IPAddress $address.IPAddress -Server $dnsQueryServer }
+                    else { Write-Status AVISO "no se comprueba el PTR de $($address.IPAddress): el servidor DNS de este DC no atiende en el puerto 53 de ninguna de sus direcciones." }
                 }
                 elseif ($pendingZone) {
                     Write-Status INFO "El PTR de $($address.IPAddress) se podrá comprobar cuando la zona esté cargada (repite la opción 5 en unos minutos)."
@@ -2757,7 +3392,8 @@ function Test-DnsConfiguration {
             Where-Object { (Test-TcpPort -ComputerName $_ -Port 5985) -and (Test-TcpPort -ComputerName $_ -Port 53) } |
             Select-Object -First 1
     }
-    foreach ($zone in @($dnsRoot, "_msdcs.$rootDomain")) {
+    # Sin servidor DNS local no hay zonas que revisar aquí
+    foreach ($zone in @(if ($localDns) { $dnsRoot, "_msdcs.$rootDomain" })) {
         try {
             $zoneInfo = Get-DnsServerZone -Name $zone -ErrorAction Stop
             if ($zoneInfo.IsReadOnly) {
@@ -2810,10 +3446,21 @@ function Test-DnsConfiguration {
         }
     }
 
+    # Dónde se consultan los registros: el DNS de este DC o, si no lo tiene, el primer DNS de las tarjetas que respondió
+    if (-not $dnsQueryServer) {
+        $dnsQueryServer = $respondingDnsServers | Select-Object -First 1
+        if ($dnsQueryServer) { Write-Status INFO "registros consultados en el servidor DNS $dnsQueryServer." }
+    }
+    if (-not $dnsQueryServer) {
+        Write-Status FALLO "no hay ningún servidor DNS que responda al que consultar los registros de localización de AD (ver el apartado 1)."
+        Write-Log INFO "Comprobaciones de DNS finalizadas."
+        return
+    }
+
     $srvProblems = $false
     foreach ($check in $srvChecks) {
         try {
-            $records = @(Resolve-DnsName -Name $check.Name -Type SRV -Server 127.0.0.1 -DnsOnly -ErrorAction Stop | Where-Object { $_.Type -eq 'SRV' })
+            $records = @(Resolve-DnsName -Name $check.Name -Type SRV -Server $dnsQueryServer -DnsOnly -ErrorAction Stop | Where-Object { $_.Type -eq 'SRV' })
         }
         catch {
             $records = @()
@@ -2838,7 +3485,7 @@ function Test-DnsConfiguration {
     try {
         $ntdsGuid = (Get-ADObject -Identity $thisDc.NTDSSettingsObjectDN -Properties objectGUID -ErrorAction Stop).objectGUID
         $alias = "$ntdsGuid._msdcs.$rootDomain"
-        $cname = Resolve-DnsName -Name $alias -Type CNAME -Server 127.0.0.1 -DnsOnly -ErrorAction Stop |
+        $cname = Resolve-DnsName -Name $alias -Type CNAME -Server $dnsQueryServer -DnsOnly -ErrorAction Stop |
             Where-Object { $_.Type -eq 'CNAME' } | Select-Object -First 1
         if ($cname -and $cname.NameHost -eq $myHost) {
             Write-Status OK "Alias de replicación: $alias -> $($cname.NameHost)"
@@ -2884,6 +3531,11 @@ function Set-NtpConfigurationTask {
     }
 
     $pdc = $domain.PDCEmulator
+    if (-not $pdc) {
+        Write-Status FALLO "el rol de emulador PDC no tiene un titular válido: no se puede revisar ni configurar la hora del dominio." -Indent 0
+        Write-Status INFO "La opción 1 da el detalle. Toma el rol en un DC que funcione (Move-ADDirectoryServerOperationMasterRole -Force) y repite esta opción."
+        return
+    }
     $isPdc = $pdc -eq $localFqdn
     # Solo el PDC del dominio raíz del bosque usa NTP externo; en un dominio secundario, el PDC toma la hora de un DC
     # del dominio superior, y los demás DCs, del PDC de su dominio o de un DC del dominio superior
@@ -2892,7 +3544,8 @@ function Set-NtpConfigurationTask {
     $w32Params = 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\Parameters'
     $syncType = Get-RegistryValueOrNull -Path $w32Params -Name 'Type'
     $ntpServers = Get-RegistryValueOrNull -Path $w32Params -Name 'NtpServer'
-    $source = ([string](& w32tm /query /source 2>&1 | Select-Object -First 1)).Trim()
+    $timeSource = Get-TimeSource
+    $source = $timeSource.Source
     $typeDesc = switch ($syncType) {
         'NT5DS'   { 'jerarquía del dominio' }
         'NTP'     { 'servidores NTP manuales' }
@@ -2904,8 +3557,15 @@ function Set-NtpConfigurationTask {
     Write-Host "Rol de este DC        : $(if ($isPdc) { 'Emulador PDC (referencia horaria del dominio)' } else { "DC secundario (PDC: $pdc)" })"
     Write-Host "Tipo de sincronización: $syncType ($typeDesc)"
     Write-Host "Servidores NTP config.: $ntpServers"
-    Write-Host "Fuente actual         : $source"
+    Write-Host "Fuente actual         : $(if ($timeSource.Error) { 'no se pudo leer' } else { $source })"
     Write-Log INFO "NTP: es PDC = $isPdc | tipo = $syncType | NtpServer = '$ntpServers' | fuente actual = '$source'"
+    if ($timeSource.Error) {
+        # Sin la fuente no se puede valorar la configuración, y cambiarla con el servicio parado no la aplicaría
+        Write-Host ""
+        Write-Status FALLO "no se pudo leer la fuente horaria de este DC (w32tm: $($timeSource.Error))." -Indent 0
+        Write-Status INFO "Comprueba que el servicio Hora de Windows está en marcha (Get-Service w32time; Start-Service w32time) y repite esta opción."
+        return
+    }
     Add-SessionLine -Key 'NTP' -Level INFO -Text "$(if ($isPdc) { 'Es el emulador PDC' } else { "No es el emulador PDC ($pdc)" }); sincronización $syncType ($typeDesc); fuente al empezar: '$source'."
 
     $computerSystem = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue
@@ -3006,7 +3666,7 @@ function Set-NtpConfigurationTask {
                     $newSource = Wait-TimeSource -Condition { param($s) $s -and $s -notmatch 'Local CMOS Clock|Free-running System Clock|VM IC Time' }
                     Write-Log INFO "Fuente horaria tras restablecer la jerarquía: '$newSource'."
                     Add-SessionChange "Hora: este DC vuelve a sincronizar por la jerarquía del dominio (fuente después del cambio: '$newSource')."
-                    if ($newSource -notmatch 'Local CMOS Clock|Free-running System Clock|VM IC Time') {
+                    if ($newSource -and $newSource -notmatch 'Local CMOS Clock|Free-running System Clock|VM IC Time') {
                         Write-Status OK "configuración aplicada: ahora toma la hora de '$newSource'."
                     }
                     else {
@@ -3138,11 +3798,19 @@ function Set-NtpConfigurationTask {
     Write-Host "  Servidores sugeridos para España:"
     Write-Host "    hora.roa.es      -> Real Instituto y Observatorio de la Armada (hora oficial de España)"
     Write-Host "    es.pool.ntp.org  -> NTP Pool Project, servidores ubicados en España (respaldo)"
-    $peerInput = Read-Host "Servidores separados por espacios [Enter = $defaultPeers]"
-    if ([string]::IsNullOrWhiteSpace($peerInput)) {
-        $peerInput = $defaultPeers
-    }
-    $peers = @($peerInput -split '[\s;]+' | Where-Object { $_ } | ForEach-Object { $_ -replace ',0x[0-9a-fA-F]+$', '' })
+    # Solo nombres o direcciones IP; también se aceptan comas o ';' como separador (no la ',0x…' de los indicadores de w32tm)
+    $peerPattern = '^([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?|[0-9A-Fa-f:]*:[0-9A-Fa-f:.]+)$'
+    do {
+        $peerInput = Read-Host "Servidores separados por espacios [Enter = $defaultPeers]"
+        if ([string]::IsNullOrWhiteSpace($peerInput)) {
+            $peerInput = $defaultPeers
+        }
+        $peers = @($peerInput -split '[\s;]+|,(?!0x)' | Where-Object { $_ } | ForEach-Object { $_ -replace ',0x[0-9a-fA-F]+$', '' })
+        $badPeers = @($peers | Where-Object { $_ -notmatch $peerPattern })
+        if ($badPeers.Count -gt 0) {
+            Write-Status AVISO "no es un nombre ni una dirección IP: $($badPeers -join ', '). Escribe solo nombres o direcciones, separados por espacios." -Indent 4
+        }
+    } while ($badPeers.Count -gt 0)
     Write-Log INFO "Servidores NTP elegidos: $($peers -join ', ')"
 
     Write-Host "  Comprobando conectividad NTP (UDP 123)..."
@@ -3276,7 +3944,7 @@ function Test-ADSecurityPosture {
     try {
         $users = @(Get-ADUser -Filter * -ErrorAction Stop -Properties ServicePrincipalName, DoesNotRequirePreAuth, PasswordNotRequired,
             AllowReversiblePasswordEncryption, TrustedForDelegation, AdminCount, AccountNotDelegated, PasswordLastSet, LastLogonDate, whenCreated,
-            userAccountControl)
+            userAccountControl, 'msDS-SupportedEncryptionTypes', SIDHistory)
         # Cuentas de confianza con otros dominios (INTERDOMAIN_TRUST_ACCOUNT, 0x800, p. ej. 'HIJO$'): las crea y gestiona
         # Windows, con PASSWD_NOTREQD y una contraseña aleatoria que cambia sola. No son cuentas de usuario: no se revisan.
         $trustAccounts = @($users | Where-Object { $_.userAccountControl -band 0x800 })
@@ -3451,6 +4119,52 @@ function Test-ADSecurityPosture {
             'Cambiarla al menos cada 180 días, dos veces seguidas con al menos 10 horas entre cambios.' `
             'Con el hash de krbtgt se pueden forjar tickets Kerberos válidos para cualquier cuenta (Golden Ticket) mientras no se cambie.' `
             $refs.Krbtgt
+    }
+
+    # Claves AES: sin ellas, la cuenta no puede iniciar sesión en los DCs actualizados desde julio de 2026
+    $aesRisk = 'Los DCs actualizados desde julio de 2026 no aceptan RC4 (KB5073381), sea cual sea su versión de Windows Server: sin claves AES, la cuenta no puede iniciar sesión en ellos aunque la contraseña sea correcta. Un Windows Server 2025 nuevo siempre llega actualizado.'
+    try {
+        $aes = Get-AesKeyReport -Users $enabledUsers -PrivilegedDNs $(if ($privilegedFailures.Count -eq 0) { $privilegedDNs })
+        # Sin la fecha del primer DC 2008 no se puede valorar ninguna cuenta: que no parezca un OK
+        if (-not $aes.Baseline.Known) { throw 'no se pudo leer cuándo llegó al dominio el primer DC Windows Server 2008 o posterior' }
+        $krbtgtAesState = switch ($aes.Krbtgt.State) { 'Yes' { 'OK' } 'No' { 'FALLO' } default { 'AVISO' } }
+        $krbtgtAesText = switch ($aes.Krbtgt.State) {
+            'Yes' { 'Tiene claves AES' }
+            'No' { "Sin claves AES: $($aes.Krbtgt.Reason)" }
+            'Doubt' { "No se puede asegurar que tenga claves AES: $($aes.Krbtgt.Reason)" }
+            default { "Sin comprobar: $($aes.Krbtgt.Reason)" }
+        }
+        Add-Finding 'Kerberos' $krbtgtAesState 'Claves AES de krbtgt (login en DCs actualizados y Windows Server 2025)' $krbtgtAesText `
+            'Restablecer su contraseña una vez en un DC con Windows Server 2008 o posterior y esperar a que replique; no repetirlo antes de 10 horas (procedimiento en el enlace).' `
+            'krbtgt cifra los tickets de inicio de sesión de todo el dominio: sin claves AES, un DC con Windows Server 2025 no puede emitirlos y falla el inicio de sesión de todas las cuentas.' `
+            $script:AesKrbtgtManualUrl
+        # Dudosas: no se puede saber si tienen claves AES (contraseña cambiada en un DC ya retirado o actualizado después)
+        $privilegedAesText = @(
+            if ($aes.Privileged.Count -gt 0) { "sin claves: $(Format-AesAccountList $aes.Privileged)" }
+            if ($aes.PrivilegedDoubt.Count -gt 0) { "dudosas: $(Format-AesAccountList $aes.PrivilegedDoubt)" }
+        ) -join ' | '
+        $privilegedAesState = if ($aes.Privileged.Count -gt 0) { 'FALLO' } elseif ($aes.PrivilegedDoubt.Count -gt 0) { 'AVISO' } else { 'OK' }
+        Add-Finding 'Kerberos' $privilegedAesState 'Cuentas privilegiadas sin claves AES o dudosas (login en DCs actualizados)' `
+            $(if ($privilegedAesText) { $privilegedAesText } else { 'Ninguna' }) `
+            'Cambiar su contraseña en un DC con Windows Server 2008 o posterior; ante la duda, también. Basta con volver a poner la misma: para la cuenta que ejecuta el script, opción 11 del menú.' `
+            $aesRisk $script:AesRc4Url
+        $othersAesText = @(
+            if ($aes.Others.Count -gt 0) { "sin claves ($($aes.Others.Count)): $(Format-AesAccountList $aes.Others)" }
+            if ($aes.OthersDoubt.Count -gt 0) { "dudosas ($($aes.OthersDoubt.Count))$(if (-not $aes.OriginChecked) { ', sin revisar en qué DC se cambiaron por ser demasiadas' }): $(Format-AesAccountList $aes.OthersDoubt)" }
+        ) -join ' | '
+        Add-Finding 'Kerberos' $(if ($othersAesText) { 'AVISO' } else { 'OK' }) 'Otras cuentas habilitadas sin claves AES o dudosas' `
+            $(if ($othersAesText) { $othersAesText } else { 'Ninguna' }) `
+            'Cambiar su contraseña antes de la migración: los DCs nuevos llegan actualizados (o deshabilitar las que ya no se usen).' `
+            $aesRisk $script:AesRc4Url
+        Add-Finding 'Kerberos' $(if ($aes.Rc4Only.Count -gt 0) { 'AVISO' } else { 'OK' }) 'Cuentas configuradas para usar solo RC4 o DES (msDS-SupportedEncryptionTypes)' `
+            $(if ($aes.Rc4Only.Count -gt 0) { "$($aes.Rc4Only.Count) cuenta(s): $(Format-NameList $aes.Rc4Only)" } else { 'Ninguna' }) `
+            'Incluir AES en msDS-SupportedEncryptionTypes (0x18) o borrar el valor, comprobando antes que el servicio que usa la cuenta admite AES.' `
+            'No usan AES aunque tengan las claves: los servicios con esas cuentas fallarán cuando los DCs dejen de aceptar RC4.' $script:AesRc4Url
+    }
+    catch {
+        Write-Log AVISO "No se pudieron revisar las claves AES: $($_.Exception.Message)"
+        Add-Finding 'Kerberos' 'AVISO' 'Claves AES de las cuentas (login en DCs actualizados)' "Información no accesible ($($_.Exception.Message))" `
+            'Revisar la conexión con AD y repetir la revisión.' "Esta comprobación no se ha podido hacer: el resultado real es desconocido. $aesRisk" $script:AesRc4Url
     }
 
     $builtinAdmin = $users | Where-Object { $_.SID.Value -eq "$sid-500" }
@@ -3776,17 +4490,19 @@ function Test-ADBackupStatus {
             Write-Status FALLO "${nc}: nunca se ha hecho una copia."
             continue
         }
-        $age = [int]((Get-Date) - $lastBackup).TotalDays
-        if ($age -gt $tombstoneDays) {
+        # Umbrales sobre los días sin redondear; la antigüedad, en días u horas ("hace 1 días" con [int] y 0,6 días)
+        $ageSpan = (Get-Date) - $lastBackup
+        $age = Format-Age $ageSpan
+        if ($ageSpan.TotalDays -gt $tombstoneDays) {
             $backupProblems = $true
-            Write-Status FALLO "${nc}: $lastBackup (hace $age días; supera la vida útil de los tombstones, no es restaurable)."
+            Write-Status FALLO "${nc}: $lastBackup (hace $age; supera la vida útil de los tombstones, no es restaurable)."
         }
-        elseif ($age -gt 7) {
+        elseif ($ageSpan.TotalDays -gt 7) {
             $backupProblems = $true
-            Write-Status AVISO "${nc}: $lastBackup (hace $age días)."
+            Write-Status AVISO "${nc}: $lastBackup (hace $age)."
         }
         else {
-            Write-Status OK "${nc}: $lastBackup (hace $age días)."
+            Write-Status OK "${nc}: $lastBackup (hace $age)."
         }
     }
 
@@ -4006,7 +4722,7 @@ function Test-EnvironmentCompatibility {
     Write-Host "El script se ha probado en $script:TestedVersionsText, como DC escribible y como RODC, en dominios raíz e hijo, con PowerShell 5.1." -ForegroundColor DarkGray
 
     # --- 1. Este equipo ---
-    Write-Host "`n[1/3] Este equipo" -ForegroundColor DarkCyan
+    Write-Host "`n[1/4] Este equipo" -ForegroundColor DarkCyan
     $context = Get-RunContext
     $release = [int](Get-RegistryValueOrNull -Path 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full' -Name 'Release')
     $machineText = "$($context.OsCaption), PowerShell $($PSVersionTable.PSVersion.Major).$($PSVersionTable.PSVersion.Minor), .NET Framework $(Get-DotNetVersionName $release)"
@@ -4020,7 +4736,7 @@ function Test-EnvironmentCompatibility {
     }
 
     # --- 2. Bosque y dominios ---
-    Write-Host "`n[2/3] Bosque y dominios" -ForegroundColor DarkCyan
+    Write-Host "`n[2/4] Bosque y dominios" -ForegroundColor DarkCyan
     try {
         $inventory = Get-ForestInventory
     }
@@ -4040,7 +4756,7 @@ function Test-EnvironmentCompatibility {
     Write-Log INFO "Bosque $($inventory.ForestName) nivel $($inventory.ForestLevel) | dominios: $(@($inventory.Domains | ForEach-Object { "$($_.Name)=$($_.Level)" }) -join ', ') | SYSVOL: $($inventory.Sysvol)"
 
     # --- 3. Controladores de dominio ---
-    Write-Host "`n[3/3] Controladores de dominio" -ForegroundColor DarkCyan
+    Write-Host "`n[3/4] Controladores de dominio" -ForegroundColor DarkCyan
     # Hasta 'Windows Server' inclusive: en algunos idiomas el nombre empieza por la edición ('Evaluación de Windows Server 2012 R2 Standard')
     $inventory.Dcs | Select-Object @{ n = 'DC'; e = { $_.HostName } }, @{ n = 'Dominio'; e = { $_.Domain } },
         @{ n = 'Tipo'; e = { "$(if ($_.IsRodc) { 'RODC' } else { 'escribible' })$(if ($_.IsGC) { ', GC' })" } },
@@ -4051,6 +4767,59 @@ function Test-EnvironmentCompatibility {
     Write-Host "  NivelMax: nivel funcional más alto que admite cada DC (con Windows Server 2019 y 2022, el de 2016)." -ForegroundColor DarkGray
     if (@($inventory.Dcs | Where-Object { -not $_.OsName }).Count -gt 0) {
         Write-Host "  'sin leer': ningún DC de ese dominio responde por ADWS (9389)." -ForegroundColor DarkGray
+    }
+
+    # --- 4. Claves AES ---
+    Write-Host "`n[4/4] Claves AES de las cuentas de $($inventory.LocalDomain) (login en DCs actualizados)" -ForegroundColor DarkCyan
+    Write-Host "  Los DCs actualizados desde julio de 2026 no aceptan RC4: una cuenta sin claves AES no podrá iniciar sesión en ellos." -ForegroundColor DarkGray
+    try {
+        $aes = Get-AesKeyReport
+        $aesNotes = New-Object System.Collections.Generic.List[object]
+        if (-not $aes.Baseline.Known) {
+            $aesNotes.Add([PSCustomObject]@{ Level = 'AVISO'; Text = 'No se pudo leer cuándo llegó al dominio el primer DC Windows Server 2008 o posterior: el resultado de las cuentas es incompleto.' })
+        }
+        elseif (-not $aes.Baseline.Date) {
+            $aesNotes.Add([PSCustomObject]@{ Level = 'AVISO'; Text = 'El dominio nunca ha tenido un DC Windows Server 2008 o posterior: ninguna cuenta tiene claves AES. Hay que cambiar las contraseñas en el DC nuevo antes de la migración: los DCs actualizados no aceptan RC4.' })
+        }
+        else {
+            $aesNotes.Add([PSCustomObject]@{ Level = 'INFO'; Text = "Primer DC Windows Server 2008 o posterior del dominio: $($aes.Baseline.Date.ToString('dd/MM/yyyy')). Las contraseñas anteriores no tienen claves AES." })
+            if ($aes.Baseline.Cutoff) {
+                $aesNotes.Add([PSCustomObject]@{ Level = 'INFO'; Text = "Nivel funcional del dominio en 2008 o superior desde el $($aes.Baseline.Cutoff.ToString('dd/MM/yyyy')): las contraseñas posteriores tienen claves AES seguro. Las de entre las dos fechas dependen del DC en que se cambiaron." })
+            }
+            else {
+                $aesNotes.Add([PSCustomObject]@{ Level = 'INFO'; Text = 'El nivel funcional del dominio es anterior a 2008 (o no se pudo leer): no hay una fecha a partir de la cual asegurarlo. Las contraseñas cambiadas en DCs ya retirados quedan como dudosas.' })
+            }
+        }
+        switch ($aes.Krbtgt.State) {
+            'Yes' { $aesNotes.Add([PSCustomObject]@{ Level = 'OK'; Text = 'krbtgt tiene claves AES.' }) }
+            'Doubt' { $aesNotes.Add([PSCustomObject]@{ Level = 'AVISO'; Text = "krbtgt: no se puede asegurar que tenga claves AES ($($aes.Krbtgt.Reason)). Si no las tiene, fallaría el inicio de sesión de todas las cuentas en un DC 2025. Procedimiento: $script:AesKrbtgtManualUrl" }) }
+            default { $aesNotes.Add([PSCustomObject]@{ Level = 'AVISO'; Text = "krbtgt: sin claves AES o sin comprobar ($($aes.Krbtgt.Reason)): fallaría el inicio de sesión de todas las cuentas en un DC 2025. Procedimiento: $script:AesKrbtgtManualUrl" }) }
+        }
+        if ($aes.PrivilegedFailures.Count -gt 0) {
+            $aesNotes.Add([PSCustomObject]@{ Level = 'AVISO'; Text = "No se pudieron leer los grupos $($aes.PrivilegedFailures -join ', '): las cuentas privilegiadas pueden estar incompletas." })
+        }
+        if ($aes.Privileged.Count -gt 0) { $aesNotes.Add([PSCustomObject]@{ Level = 'AVISO'; Text = "Cuentas privilegiadas sin claves AES: $(Format-AesAccountList $aes.Privileged). Cambia su contraseña antes de migrar (basta con volver a poner la misma)." }) }
+        if ($aes.PrivilegedDoubt.Count -gt 0) { $aesNotes.Add([PSCustomObject]@{ Level = 'AVISO'; Text = "Cuentas privilegiadas con claves AES dudosas: $(Format-AesAccountList $aes.PrivilegedDoubt). Ante la duda, cambia su contraseña (basta con volver a poner la misma)." }) }
+        if ($aes.Privileged.Count -eq 0 -and $aes.PrivilegedDoubt.Count -eq 0) { $aesNotes.Add([PSCustomObject]@{ Level = 'OK'; Text = 'Todas las cuentas privilegiadas habilitadas tienen claves AES.' }) }
+        if ($aes.Others.Count -gt 0) { $aesNotes.Add([PSCustomObject]@{ Level = 'AVISO'; Text = "Otras cuentas habilitadas sin claves AES ($($aes.Others.Count)): $(Format-AesAccountList $aes.Others)." }) }
+        if ($aes.OthersDoubt.Count -gt 0) {
+            $aesNotes.Add([PSCustomObject]@{ Level = 'AVISO'; Text = "Otras cuentas habilitadas con claves AES dudosas ($($aes.OthersDoubt.Count))$(if (-not $aes.OriginChecked) { ', sin revisar en qué DC se cambiaron (demasiadas)' }): $(Format-AesAccountList $aes.OthersDoubt)." })
+        }
+        if ($aes.Rc4Only.Count -gt 0) { $aesNotes.Add([PSCustomObject]@{ Level = 'AVISO'; Text = "Cuentas configuradas para usar solo RC4 o DES ($($aes.Rc4Only.Count)): $(Join-SpanishList @($aes.Rc4Only | Sort-Object | Select-Object -First 8))$(if ($aes.Rc4Only.Count -gt 8) { ' y más (detalle en la opción 7)' })." }) }
+        if ($aes.OldDcs) { $aesNotes.Add([PSCustomObject]@{ Level = 'AVISO'; Text = "Las contraseñas que se cambien en $(Join-SpanishList $aes.OldDcs) (anterior a Windows Server 2008) no tendrán claves AES: cámbialas en un DC más nuevo." }) }
+        foreach ($note in $aesNotes) {
+            Write-Status $note.Level $note.Text
+            Add-SessionLine -Key 'Compat' -Level $note.Level -Text "Claves AES: $($note.Text)"
+        }
+        if (Test-AesRegenerationNeeded) {
+            $ownText = if ($script:AesStatus.User.State -eq 'Doubt') { 'puede no tener claves AES' } else { 'no tiene claves AES' }
+            Write-Status INFO "Tu cuenta ($($script:AesStatus.UserName)) $ownText. $(Get-AesRegenerationHint)" -Indent 4
+        }
+        if ($aes.Krbtgt.State -in 'No', 'Doubt') { Show-KrbtgtAesGuidance -Reason $aes.Krbtgt.Reason -Indent 2 -Doubt:($aes.Krbtgt.State -eq 'Doubt') }
+    }
+    catch {
+        Write-Status AVISO "no se pudieron revisar las claves AES: $($_.Exception.Message)"
+        Add-SessionLine -Key 'Compat' -Level AVISO -Text "Claves AES: no se pudieron revisar ($($_.Exception.Message))."
     }
 
     # --- Conclusiones ---
@@ -4100,9 +4869,9 @@ function Add-SessionChange {
 
 function Get-SessionCounts {
     $lines = @($script:SessionSections.Values | ForEach-Object { $_.Lines })
-    $failures = @($lines | Where-Object { $_.Level -eq 'FALLO' -or $_.Level -eq 'ERROR' }).Count
+    $failures = @($lines | Where-Object { $_.Level -eq 'FALLO' -or $_.Level -eq 'ERROR' }).Count + $script:SessionTaskErrors.Count
     $warnings = @($lines | Where-Object { $_.Level -eq 'AVISO' }).Count
-    return [PSCustomObject]@{ Tasks = $script:SessionSections.Count; Failures = $failures; Warnings = $warnings; Changes = $script:SessionChanges.Count }
+    return [PSCustomObject]@{ Tasks = $script:SessionSections.Count + $script:SessionTaskErrors.Count; Failures = $failures; Warnings = $warnings; Changes = $script:SessionChanges.Count }
 }
 
 # Lo que han averiguado y cambiado las tareas de esta sesión. No repite ninguna comprobación: cada sección lleva la
@@ -4121,9 +4890,14 @@ function Show-SessionSummary {
     Write-Host ""
     & $emit '=== Resumen de la sesión ===' 'Cyan'
     & $emit " Equipo: $($context.Computer) ($role) | $($context.OsCaption)" 'DarkGray'
-    if ($script:SessionSections.Count -eq 0 -and $script:SessionChanges.Count -eq 0) {
+    if ($script:SessionSections.Count -eq 0 -and $script:SessionChanges.Count -eq 0 -and $script:SessionTaskErrors.Count -eq 0) {
         & $emit ' No se ha ejecutado ninguna tarea en esta sesión.' 'DarkGray'
         return
+    }
+    if ($script:SessionTaskErrors.Count -gt 0) {
+        Write-Host ""
+        & $emit 'Opciones interrumpidas por un error no previsto (revisa en el log qué llegaron a hacer):' 'Red'
+        foreach ($taskError in $script:SessionTaskErrors) { & $emit "  $($taskError.Time.ToString('HH:mm'))  opción $($taskError.Option): $($taskError.Text)" 'Red' }
     }
 
     Write-Host ""
@@ -4167,7 +4941,8 @@ function Show-SessionSummary {
     }
 
     # Una opción puede rellenar varias secciones (la 1, 'Salud' y 'DCs'): cuenta como ejecutada si tiene alguna
-    $runOptions = @($script:SessionSections.Keys | Where-Object { $script:SessionSectionOrder.Contains($_) } | ForEach-Object { $script:SessionSectionOrder[$_].Option })
+    $runOptions = @($script:SessionSections.Keys | Where-Object { $script:SessionSectionOrder.Contains($_) } | ForEach-Object { $script:SessionSectionOrder[$_].Option }) +
+                  @($script:SessionTaskErrors | ForEach-Object { $_.Option })
     $notRun = @($script:SessionSectionOrder.Values | ForEach-Object { $_.Option } | Where-Object { $_ -notin $runOptions } | Sort-Object -Unique)
     # En modo limitado solo cuenta la opción 2: las demás no se pueden ejecutar
     if ($context.LegacyOs) { $notRun = @($notRun | Where-Object { $_ -in $script:LegacyOptions }) }
@@ -4195,6 +4970,9 @@ function Show-Menu {
     )
     Write-Host " Equipo  : $($context.Computer) ($role)" -ForegroundColor DarkGray
     Write-Host " Permisos: $(if ($rights) { $rights -join ', ' } else { 'ninguno de administración del dominio' })" -ForegroundColor DarkGray
+    if ($context.Incomplete) {
+        Write-Host " AVISO: no se ha podido leer del todo el tipo de DC o los permisos (detalle en el log); se vuelve a intentar al mostrar el menú." -ForegroundColor Yellow
+    }
     if ($context.LegacyOs) {
         Write-Host " Sistema : $($context.OsCaption), PowerShell $($PSVersionTable.PSVersion.Major).$($PSVersionTable.PSVersion.Minor): MODO LIMITADO" -ForegroundColor Yellow
     }
@@ -4204,6 +4982,7 @@ function Show-Menu {
     else {
         Write-Host " Sistema : $($context.OsCaption), PowerShell $($PSVersionTable.PSVersion.Major).$($PSVersionTable.PSVersion.Minor): versión NO probada (probado en $script:TestedVersionsText)" -ForegroundColor Yellow
     }
+    Show-AesHeaderLine
     Write-Host "--------------------------------------------------"
     # Lo que no se puede hacer desde aquí se indica en la propia opción, en gris, para no descubrirlo a mitad de la tarea
     $notDc = if (-not $context.IsDC) { 'no disponible: este equipo no es un DC' }
@@ -4242,6 +5021,12 @@ function Show-Menu {
         # Las que no se pueden ejecutar, en gris; las que solo tienen una parte limitada, con la nota en gris
         if ($item.Limit -eq $notDc -or $item.Unavailable) { Write-Host "$($item.Text) [$($item.Limit)]" -ForegroundColor DarkGray }
         else { Write-Host $item.Text -NoNewline; Write-Host " [$($item.Limit)]" -ForegroundColor DarkGray }
+    }
+    # Opción 11: solo si la cuenta que ejecuta el script no tiene claves AES; resaltada, también en modo limitado
+    if (Test-AesRegenerationNeeded) {
+        $aesBlocker = Get-AesRegenerationBlocker
+        Write-Host "11. >> Regenerar las claves AES de tu cuenta (login en DCs actualizados) <<" -ForegroundColor Black -BackgroundColor Yellow -NoNewline
+        if ($aesBlocker) { Write-Host " [no disponible: $aesBlocker]" -ForegroundColor DarkGray } else { Write-Host '' }
     }
     Write-Host " 0. Salir"
     $counts = Get-SessionCounts
@@ -4284,36 +5069,65 @@ function Start-AdminConsole {
             if (-not $context.EnterpriseAdmin) { "no perteneces a 'Enterprise Admins': no podrás habilitar la Papelera ni añadir la cuenta a 'Enterprise Admins' y 'Schema Admins'" }
         )
     }
+    # Claves AES de la cuenta que ejecuta el script y de krbtgt: cabecera del menú, avisos y opción 11.
+    # Un error no previsto aquí no debe impedir arrancar la consola: se anota y se sigue sin esa línea.
+    try { $null = Update-SessionAesStatus }
+    catch {
+        $script:AesStatus = $null
+        Write-Log ERROR "No se pudieron comprobar las claves AES al arrancar: $($_.Exception.Message) ($($_.InvocationInfo.PositionMessage -replace '\s+', ' '))"
+        Write-Host "AVISO: no se pudieron comprobar las claves AES de tu cuenta ni de krbtgt: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
     if ($limits) {
         Write-Host ""
         $limits | ForEach-Object { Write-Host "AVISO: $_." -ForegroundColor Yellow }
+    }
+    $aesShown = Show-AesStartupWarnings
+    if ($limits -or $aesShown) {
         $null = Read-Host "Pulsa Enter para continuar"
     }
 
     $continuar = $true
     while ($continuar) {
         Show-Menu
-        $choice = Read-Host "Selecciona una tarea"
+        $choice = "$(Read-Host "Selecciona una tarea")".Trim()
         Write-Log INFO "Menú principal: opción seleccionada '$choice'."
 
         if ($context.LegacyOs -and $choice -in '1', '3', '4', '5', '6', '7', '8', '9') {
-            Write-Host "La opción $choice no está disponible en modo limitado ($($context.OsName)): solo la 2 (crear la cuenta), la 10 y la 0." -ForegroundColor Red
+            Write-Host "La opción $choice no está disponible en modo limitado ($($context.OsName)): solo la 2 (crear la cuenta), la 10$(if (Test-AesRegenerationNeeded) { ', la 11' }) y la 0." -ForegroundColor Red
             Write-Log AVISO "Opción $choice no disponible en modo limitado."
         }
         else {
-            switch ($choice) {
-                '1' { Test-DCHealth | Out-Null }
-                '2' { New-PrivilegedAdminUser }
-                '3' { Enable-ADRecycleBinTask }
-                '4' { Get-PrivilegedGroupAudit }
-                '5' { Test-DnsConfiguration }
-                '6' { Set-NtpConfigurationTask }
-                '7' { Test-ADSecurityPosture }
-                '8' { Test-ADBackupStatus }
-                '9' { Test-EnvironmentCompatibility }
-                '10' { Show-SessionSummary }
-                '0' { $continuar = $false }
-                default { Write-Host "Opción no válida." -ForegroundColor Red }
+            # Un error que la tarea no haya previsto no cierra la consola: se muestra, queda en el log y en el resumen,
+            # y se vuelve al menú. Sin este try, el trap de arriba terminaría la sesión sin mostrar el resumen.
+            try {
+                switch ($choice) {
+                    '1' { Test-DCHealth | Out-Null }
+                    '2' { New-PrivilegedAdminUser }
+                    '3' { Enable-ADRecycleBinTask }
+                    '4' { Get-PrivilegedGroupAudit }
+                    '5' { Test-DnsConfiguration }
+                    '6' { Set-NtpConfigurationTask }
+                    '7' { Test-ADSecurityPosture }
+                    '8' { Test-ADBackupStatus }
+                    '9' { Test-EnvironmentCompatibility }
+                    '10' { Show-SessionSummary }
+                    # Solo existe mientras la cuenta no tenga claves AES (se muestra resaltada en el menú)
+                    '11' {
+                        if (Test-AesRegenerationNeeded) { $null = Invoke-AesKeyRegeneration }
+                        else { Write-Host "Opción no válida." -ForegroundColor Red }
+                    }
+                    '0' { $continuar = $false }
+                    default { Write-Host "Opción no válida." -ForegroundColor Red }
+                }
+            }
+            catch {
+                $taskError = $_
+                Write-Host ""
+                Write-Host "ERROR no previsto en la opción $($choice): $($taskError.Exception.Message)" -ForegroundColor Red
+                Write-Host "La tarea se ha interrumpido; lo que hubiera hecho hasta ese momento está en el log. La consola sigue abierta." -ForegroundColor Red
+                $script:SessionCaptureKey = $null
+                Write-Log ERROR "Error no controlado en la opción $($choice): $($taskError.Exception.Message) ($($taskError.InvocationInfo.PositionMessage -replace '\s+', ' '))"
+                $script:SessionTaskErrors.Add([PSCustomObject]@{ Time = Get-Date; Option = $choice; Text = $taskError.Exception.Message })
             }
         }
         # Lo que se muestre fuera de una tarea no va a su sección del resumen
@@ -4326,7 +5140,7 @@ function Start-AdminConsole {
         }
     }
 
-    if ($script:SessionSections.Count -gt 0 -or $script:SessionChanges.Count -gt 0) { Show-SessionSummary -ToLog }
+    if ($script:SessionSections.Count -gt 0 -or $script:SessionChanges.Count -gt 0 -or $script:SessionTaskErrors.Count -gt 0) { Show-SessionSummary -ToLog }
     Write-Log INFO "===== Fin de sesión de ConfigNuevoDC.ps1 ====="
     Write-Host ""
     Write-Host "Saliendo..." -ForegroundColor Cyan

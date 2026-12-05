@@ -10,9 +10,9 @@
 # Compatible con PowerShell 3.0 o posterior (modo limitado en Windows Server 2012 y 2012 R2).
 
 & {
-    $version  = 'v3.0'
+    $version  = 'v4.0'
     $url      = "https://raw.githubusercontent.com/ivaner02/NewDCcheck.ps1/$version/ConfigNuevoDC.ps1"
-    $expected = 'FC803EE0E27A5D3DAF68BDCEBFD5669B5639A90B68840EE95050682705C74284'
+    $expected = '7B695D2626A5E763403E2556C48764A40D81F6052A5B8A95774CAA2377AC6602'
 
     if ($PSVersionTable.PSVersion.Major -lt 3) {
         Write-Host "ERROR: NewDCcheck necesita PowerShell 3.0 o posterior (este equipo tiene la $($PSVersionTable.PSVersion))." -ForegroundColor Red

@@ -10,7 +10,7 @@ En el DC, en una PowerShell **como administrador**:
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; irm https://raw.githubusercontent.com/ivaner02/NewDCcheck.ps1/main/run.ps1 | iex
 ```
 
-El comando ejecuta siempre la última versión publicada. Para una versión concreta, cambia `main` por su etiqueta (por ejemplo, `v4.0`).
+El comando ejecuta siempre la última versión publicada. Para una versión concreta, cambia `main` por su etiqueta (por ejemplo, `v4.1`).
 
 - La primera parte activa TLS 1.2, que GitHub exige. Windows Server 2012 R2 y 2016 no lo usan por defecto y, sin ella, la descarga falla con "No se puede crear un canal seguro SSL/TLS".
 - No se escribe ningún archivo del script en disco: `run.ps1` obtiene `ConfigNuevoDC.ps1` en memoria, **verifica su SHA-256** y lo ejecuta.
@@ -26,9 +26,9 @@ Al arrancar, el script comprueba:
 - módulo `ActiveDirectory` (presente en cualquier DC);
 - modo de lenguaje `FullLanguage`. Con AppLocker o WDAC en modo restringido no se ejecuta: el script no está firmado;
 - PowerShell 5.1 desde Windows Server 2016, o 3.0 en versiones anteriores (modo limitado);
-- el servicio ADWS en marcha en el propio DC. Si está parado, ofrece arrancarlo; si aún no atiende el directorio (DC o servicio recién arrancado), espera hasta 5 minutos.
+- el servicio ADWS en marcha en el propio DC. Si está parado, ofrece arrancarlo; si aún no atiende el directorio (DC o servicio recién arrancado), espera hasta 5 minutos. Si el DC aún no se anuncia como DC (SYSVOL sin publicar: recién promovido o restaurado), trabaja con su propio ADWS y lo avisa.
 
-Las opciones 10 y 102 leen los demás DCs por WinRM (puerto 5985), activo de serie en los DCs con el perfil de red Dominio.
+Las opciones 10, 102 y 103 leen los demás DCs por WinRM (puerto 5985), activo de serie en los DCs con el perfil de red Dominio.
 
 ## Menú
 
@@ -40,6 +40,7 @@ La cabecera muestra el equipo, los permisos, la versión de Windows, las [claves
  100   Opciones variables: solo aparecen cuando hacen falta
  101
  102
+ 103
 --------------------------------------------------
  R     Resumen de la sesión
  0     Salir
@@ -51,7 +52,7 @@ La cabecera muestra el equipo, los permisos, la versión de Windows, las [claves
 
 | Opción | Qué hace | ¿Cambia algo? |
 |---|---|---|
-| 1 | Salud y replicación: titulares de los roles FSMO, `dcdiag`, replicación entrante de todos los DCs, desfase horario con el emulador PDC, SYSVOL, catálogo global, disco y perfil de red de la tarjeta (con los puertos de AD que el firewall bloquea si no es Dominio) | Solo reintenta replicar las particiones con errores de conexión antiguos |
+| 1 | Salud y replicación: titulares de los roles FSMO, `dcdiag`, replicación entrante de todos los DCs, desfase horario con el emulador PDC, SYSVOL, catálogo global, disco y perfil de red de la tarjeta (con los puertos de AD que el firewall bloquea si no es Dominio). **Nuevo:** SYSVOL atascado tras una restauración, con FRS (lee su registro y explica BurFlags D4/D2) o con DFSR (sincronización inicial que no termina); funciona aunque el DC aún no se anuncie | Solo reintenta replicar las particiones con errores de conexión antiguos |
 | 2 | Crea la cuenta `adm.solitium` tras las validaciones de la opción 1: OU a elegir, contraseña generada (24 caracteres) o manual, sin caducidad y no delegable. Grupos: Domain Admins, Administrators y Group Policy Creator Owners, y en el dominio raíz Enterprise Admins y Schema Admins (sí por defecto) | Sí |
 | 3 | Habilita la Papelera de Reciclaje en el maestro de nombres de dominio (Enterprise Admins, nivel 2008 R2 o superior; pide escribir `CONFIRMAR` porque es irreversible) | Sí |
 | 4 | Audita los grupos privilegiados: cuentas inactivas, sin inicios de sesión, deshabilitadas o con contraseña que no caduca | No |
@@ -71,6 +72,7 @@ Cada una conserva su número aparezca o no.
 | 100 | Resaltada, si tu cuenta no tiene claves AES (ver [abajo](#claves-aes-inicio-de-sesión-en-dcs-actualizados)) | Las regenera sin cambiar la contraseña: pide la actual, la comprueba contra el DC (3 intentos) y vuelve a ponerla. Necesita un DC escribible del dominio de la cuenta y Domain Admins; si no se puede, explica por qué | Sí |
 | 101 | Resaltada, si la tarjeta de red no tiene el perfil Dominio | Fuerza una nueva detección del perfil, de menos a más riesgo. Ver [abajo](#perfil-de-red-de-la-tarjeta) | Sí (la red, temporalmente) |
 | 102 | Si el dominio tiene DCs con un Windows anterior al de este. En el modo limitado, siempre: analiza el propio DC antiguo | **Dependencias del DC antiguo** y comparación con este. Ver [abajo](#dependencias-del-dc-antiguo-opción-102) | No |
+| 103 | Si hay indicios de un DC retirado (la cabecera lo muestra en «DCs retirados») | **Retirada de DCs:** qué queda de un DC ya degradado o retirado a la fuerza, en AD, en DNS y en la configuración de los DCs que siguen. Ver [abajo](#retirada-de-dcs-opción-103) | No |
 
 Todo cambio pide confirmación antes de aplicarse. Al terminar cada opción, cualquier tecla vuelve al menú (Mayús, Ctrl, Alt y similares no cuentan, para no borrar el resultado sin querer); para salir, la opción 0.
 
@@ -114,19 +116,38 @@ Desde el DC nuevo, pregunta qué DC antiguo analizar y lo lee por WinRM; si WinR
 
 Tiene su propio apartado en el resumen de la sesión.
 
+## Retirada de DCs (opción 103)
+
+Solo lectura. Aparece cuando el script encuentra al arrancar indicios de un DC retirado: un NTDS Settings eliminado, un objeto de servidor sin NTDS Settings, un DC que lleva más que la vida útil de los objetos eliminados sin actividad, miembros de la replicación de SYSVOL (DFSR o FRS) que ya no son DCs, cuentas `krbtgt_NNNNN` de RODC huérfanas o la ficha que el propio script guarda en el log de los DCs anteriores. La cabecera lo muestra en «DCs retirados».
+
+Pide el DC (de la lista o escribiendo su nombre), su nombre completo y sus IPs, y si sigue encendido como servidor miembro. Después revisa:
+
+- **AD:** NTDS Settings, objeto de servidor y conexiones de replicación desde él, su cuenta de equipo (habilitada, SPN de DC como `NtFrs-…` o `Dfsr-…`) y las carpetas personales, perfiles y scripts de inicio de los usuarios que apuntan a él.
+- **DNS:** registros del localizador (SRV), registros A del dominio, servidores de nombres (NS), delegaciones que solo apuntan a él (`_msdcs` incluida), alias `_msdcs` y PTR.
+- **Los DCs que siguen:** servidores DNS de las tarjetas, reenviadores y reenviadores condicionales, zonas con su IP como maestro, fuente de hora, y opciones DHCP 006, 042 y 044; si su IP se ha reasignado, lo dice.
+- **GPO y NETLOGON** que lo nombran o usan su IP, y espacios de nombres DFS con destinos en él.
+
+Termina con «retirada LIMPIA» o con los restos que quedan (fallos y avisos), con cómo borrarlos. Si el DC sigue registrado (apagado sin degradar), explica la limpieza de metadatos.
+
 ## Claves AES: inicio de sesión en DCs actualizados
 
-Los DCs con las actualizaciones de Windows desde julio de 2026 (KB5073381, de Windows Server 2012 a 2025) ya no aceptan RC4 en Kerberos. Una cuenta cuya contraseña no se ha cambiado nunca en un DC con Windows Server 2008 o posterior solo tiene claves RC4: **no puede iniciar sesión en esos DCs aunque la contraseña sea correcta** ("La credencial no es válida"). Es el caso típico del Administrador de dominios que vienen de Windows Server 2003, o de un dominio creado con 2008 o posterior cuya contraseña del Administrador viene de la cuenta local, de antes de la promoción.
+Las actualizaciones de Windows desde julio de 2026 (KB5073381) traen un modo de cumplimiento en el que el KDC no acepta RC4 para las cuentas sin cifrados configurados. Un DC con Windows Server 2025, o uno en ese modo de cumplimiento, **puede rechazar el inicio de sesión de una cuenta que solo tiene claves RC4 aunque la contraseña sea correcta** ("La credencial no es válida"); un 2016 actualizado (12/2026) aún la acepta. Una cuenta solo tiene claves RC4 si su contraseña no se ha cambiado nunca en un DC con Windows Server 2008 o posterior: es el caso típico del Administrador de dominios que vienen de Windows Server 2003, o de un dominio cuya contraseña del Administrador viene de la cuenta local, de antes de la promoción.
 
 Al arrancar, el script lo comprueba para la cuenta que lo ejecuta y para `krbtgt`:
 
-- **Cabecera del menú:** `Claves AES (login en DCs actualizados):` con el resultado de cada cuenta: «sí» en verde, «NO» en blanco sobre rojo, «dudoso» en negro sobre amarillo. Lo dudoso se trata como NO: regenerar las claves con la misma contraseña no tiene coste.
-- **Aviso al arrancar** si falta en alguna de las dos. Para la cuenta propia, remite a la opción 100; para `krbtgt`, explica el procedimiento (restablecerla una vez en un DC escribible, esperar a la replicación, no repetir antes de 10 horas) con el enlace al manual de Microsoft. El script no toca `krbtgt`.
-- **Opción 7:** hallazgos de `krbtgt`, cuentas privilegiadas y otras cuentas habilitadas sin claves AES, y cuentas configuradas para usar solo RC4 o DES.
+- **Cabecera del menú:** `Claves AES (login en DCs actualizados):` con el resultado de cada cuenta: «sí» en verde, «NO» en blanco sobre rojo, «dudoso» en negro sobre amarillo, y la opción donde se arregla: «(opción 100)» para la cuenta propia y «(opción 9)» para `krbtgt`. Lo dudoso se trata como NO: regenerar las claves con la misma contraseña no tiene coste.
+- **Aviso al arrancar** si falta en alguna de las dos, con el motivo. Para la cuenta propia, remite a la opción 100; para `krbtgt`, explica el procedimiento (restablecerla una vez en un DC escribible, esperar a la replicación, no repetir antes de 10 horas) con el enlace al manual de Microsoft. El script no toca `krbtgt`.
+- **Opción 7:** hallazgos de `krbtgt` (diciendo si está comprobado en el KDC o deducido), cuentas privilegiadas y otras cuentas habilitadas sin claves AES, y cuentas configuradas para usar solo RC4 o DES.
 - **Opción 9:** apartado con lo mismo, la fecha del primer DC con Windows Server 2008 y los DCs anteriores que quedan.
-- **Opción 10:** qué clientes y cuentas piden todavía tickets RC4.
+- **Opción 10:** con qué cifra cada KDC los tickets de inicio de sesión (`krbtgt`), el evento 42 del KDC y qué clientes y cuentas piden todavía tickets RC4.
 
-Cómo lo deduce, sin leer las claves: por la fecha de la contraseña frente a la llegada del primer DC 2008 al dominio y la última subida del nivel funcional, y por el DC en que se cambió (metadatos de replicación). Las cuentas migradas de otro dominio (`sIDHistory`) con la contraseña de los días de la migración quedan como dudosas. Límite: ver **Claves AES** en [Limitaciones](#limitaciones).
+**Cómo lo comprueba**, sin leer las claves (eso exigiría replicar secretos): primero, lo que ve el KDC del propio DC en sus registros.
+
+- **Cifrado de los tickets de inicio de sesión (TGT)** en los eventos 4768, presente en cualquier DC 2008 o posterior: si el KDC cifra con AES, `krbtgt` tiene claves AES y se usan. Con el nivel funcional del dominio anterior a 2008, el KDC cifra con RC4 aunque `krbtgt` tenga claves AES: hay que subir el nivel (al pasar de 2003 a 2008, Windows restablece `krbtgt` sola).
+- **Claves disponibles** de la cuenta y de `krbtgt` en el 4768, en los DCs con las actualizaciones de 2025 (2019 o posterior, y 2016 con la de enero de 2025).
+- **Evento 42 del KDC** («carece de claves seguras para la cuenta»).
+
+Solo si el KDC no tiene nada posterior al último cambio de contraseña, lo **deduce**: por la fecha de la contraseña frente a la llegada del primer DC 2008 al dominio y la última subida del nivel funcional, y por el DC en que se cambió (metadatos de replicación). Para `krbtgt`, una contraseña anterior al último cambio de nivel queda como dudosa. Las cuentas migradas de otro dominio (`sIDHistory`) con la contraseña de los días de la migración también quedan como dudosas. Límite: ver **Claves AES** en [Limitaciones](#limitaciones).
 
 ## Situaciones que tiene en cuenta
 
@@ -134,6 +155,8 @@ Cómo lo deduce, sin leer las claves: por la fecha de la contraseña frente a la
 - **DCs que no replican:** aviso o fallo según los días sin replicar, y aviso de los que superan la vida útil de los objetos eliminados.
 - **Roles FSMO sin titular.**
 - **Arranques:** DC recién arrancado, arranque conjunto de varios DCs (errores de replicación transitorios) y tarjeta en el perfil Público tras arrancar.
+- **DC que aún no se anuncia** (SYSVOL sin publicar: recién promovido, o restaurado con FRS esperando a otro DC): las comprobaciones previas y la opción 1 consultan al propio DC en lugar de al localizador de DCs, que no lo encuentra.
+- **Cuenta de otro dominio del bosque** (la del dominio raíz en un DC de un dominio hijo): todas las opciones leen el dominio del DC, y sus claves AES se comprueban contra un DC de su propio dominio.
 - **Hora:** `Advertising` tras traspasar el emulador PDC (dcdiag en español o inglés), jerarquía invertida y sincronización con el host de virtualización.
 - **Cuenta:** la busca en todos los DCs antes de crearla y deshace la cuenta a medio crear si algo falla.
 - **Papelera de Reciclaje:** roles FSMO repartidos entre varios DCs.
@@ -151,20 +174,22 @@ Cómo lo deduce, sin leer las claves: por la fecha de la contraseña frente a la
 | RODC | Sin las opciones 2 y 100; la opción 5 solo comprueba |
 | Equipo que no es DC (con RSAT) | Opciones 4, 9 y R |
 | DCs con Windows Server 2008 o 2003 en el dominio (sin ejecutar allí el script) | Los tiene en cuenta (por LDAP si no tienen ADWS) y la opción 9 los señala |
+| Dominio con nivel funcional 2003 y SYSVOL con FRS (un 2012 R2 y un 2016 nuevo) | Todas las opciones en el 2016, modo limitado en el 2012 R2, y la retirada del 2012 R2 con la opción 103 (probado) |
 
 ## Limitaciones
 
 - **Windows Server 2008 R2 sin WMF:** no funciona, porque PowerShell 2.0 no puede leer el script. Con WMF 3.0 o posterior arrancaría en modo limitado (sin probar), pero la comprobación de replicación fallaría: su módulo de AD no tiene esos cmdlets.
 - **Windows Server 2008 y 2003:** no funciona (no hay módulo `ActiveDirectory`). La cuenta se crea desde un DC moderno del dominio o a mano.
-- **Solo informa, sin corregir,** de la replicación, los roles FSMO, la migración de FRS a DFSR, los niveles funcionales, las copias de seguridad, los hallazgos de la opción 7, los protocolos antiguos (no activa auditorías) y las dependencias del DC antiguo.
+- **Solo informa, sin corregir,** de la replicación, los roles FSMO, la migración de FRS a DFSR, los niveles funcionales, las copias de seguridad, los hallazgos de la opción 7, los protocolos antiguos (no activa auditorías), las dependencias del DC antiguo y los restos de los DCs retirados.
 - **Cuenta:** siempre `adm.solitium`.
 - **Ámbito:** el propio DC y su bosque, sin confianzas entre bosques.
 - **Sin modo desatendido.**
 - **Hora:** solo detecta Hyper-V y VMware.
 - **`Advertising`:** solo se reconoce con dcdiag en español o inglés.
 - **Perfil de red:** la predicción de puertos no ve firewalls de terceros ni reglas IPsec. En Windows Server 2022 y 2025 no se pudo provocar un perfil Público real en el laboratorio: la opción 101 se probó allí simulando el perfil, con cada paso ejecutado de verdad.
-- **Opciones 10 y 102:** sin WinRM hacia un DC, ese DC no se lee (se dice cuál). La opción 10 no se ha probado con tráfico real de NTLMv1 ni con los eventos 201 a 209 del KDC, y la parte de Exchange de la opción 9, sin servidores Exchange reales.
-- **Claves AES:** el script no lee las claves de las cuentas (haría falta replicar secretos, como hace un ataque DCSync); las deduce por la fecha de la contraseña y el DC en que se cambió. No detecta una contraseña puesta directamente como hash: copiada por una herramienta de migración entre dominios (ADMT y similares; con `sIDHistory` y contraseña de los 30 días siguientes a la migración, sí la marca como dudosa), o por herramientas como DSInternals o mimikatz. Esas cuentas no tienen claves AES aunque el script diga "sí". Ante la duda, regenerarlas con la misma contraseña (opción 100, o cambiándola) no tiene coste.
+- **Opciones 10, 102 y 103:** sin WinRM hacia un DC, ese DC no se lee (se dice cuál). La opción 10 no se ha probado con tráfico real de NTLMv1 ni con los eventos 201 a 209 del KDC, y la parte de Exchange de la opción 9, sin servidores Exchange reales.
+- **Claves AES:** el script no lee las claves de las cuentas (haría falta replicar secretos, como hace un ataque DCSync). Las comprueba en los registros del KDC del propio DC (cifrado del TGT, claves del 4768 y evento 42) y, si no hay nada posterior al último cambio de contraseña, las deduce. En un RODC, o con la auditoría de Kerberos desactivada, solo deduce. La deducción no detecta una contraseña puesta directamente como hash: copiada por una herramienta de migración entre dominios (ADMT y similares; con `sIDHistory` y contraseña de los 30 días siguientes a la migración, sí la marca como dudosa), o por herramientas como DSInternals o mimikatz. En un DC con las actualizaciones de 2025, el 4768 de esa cuenta sí lo delata. Ante la duda, regenerarlas con la misma contraseña (opción 100, o cambiándola) no tiene coste.
+- **Evento 42 del KDC:** solo se ha probado simulado (en el laboratorio no se consigue un `krbtgt` sin claves AES con el nivel 2008 o superior). Su ausencia no prueba nada: el script solo lo usa para confirmar un «NO».
 
 ## Registro
 
@@ -181,6 +206,7 @@ La ruta se muestra al salir. Las contraseñas nunca se escriben en el log.
 
 | Versión | Cambios |
 |---|---|
+| v4.1 | **Opción 103:** retirada de DCs (restos en AD, DNS y la configuración de los DCs que siguen, y metadatos huérfanos), visible solo con indicios; también con SYSVOL en FRS. **Claves AES y `krbtgt` comprobadas en el KDC** (cifrado del TGT, claves del 4768 y evento 42) antes que deducidas; la cabecera solo muestra el resultado y la opción. Regla de `krbtgt` corregida con pruebas: con el nivel funcional anterior a 2008 el KDC cifra con RC4; al subirlo desde 2003, Windows restablece `krbtgt`. El aviso de RC4 se limita a Windows Server 2025 y al modo de cumplimiento de KB5073381. **Cuenta de otro dominio del bosque:** las opciones leen el dominio del DC. **DC que aún no se anuncia:** las comprobaciones previas ya no se cierran y la opción 1 consulta al propio DC; SYSVOL atascado (FRS o DFSR) tras una restauración. Probado en Windows Server 2012 R2, 2016, 2019, 2022 y 2025, con RODC, dominio hijo (también con una cuenta del raíz) y un dominio de nivel 2003 con FRS. |
 | v4.0 | **Menú en tres bloques:** generales (1 a 10), variables desde el 100 (solo cuando hacen falta) y cierre (R y 0). Cambia la numeración: el resumen pasa a la R y las claves AES, a la 100. **Perfil de red:** cabecera, aviso al arrancar, FALLO en la opción 1 con los puertos de AD bloqueados y opción 101 para repararlo. **Opción 10:** protocolos antiguos en uso (RC4 y DES, LDAP sin firma, NTLMv1, SMB1) en todos los DCs, explicando las auditorías que faltan. **Opción 102:** dependencias del DC antiguo y comparación con el nuevo, también en el modo limitado. **Opción 5:** sitios, subredes, caducidad de DNS y restos de DCs retirados. **Opción 9:** esquema, confianzas y Exchange. Probado en Windows Server 2012 R2, 2016, 2019, 2022 y 2025, con RODC, dominio hijo (también con una cuenta del raíz) y un DC 2022 nuevo en un dominio con DCs 2012 R2. |
 | v3.0 | **Claves AES:** comprobación al arrancar de la cuenta propia y de `krbtgt` (cabecera en colores y aviso), opción 11 para regenerarlas con la misma contraseña (también en 2012 R2) y hallazgos en las opciones 7 y 9. **Correcciones:** un error no previsto en una opción ya no cierra la consola (se muestra, queda en el log y en el resumen); el contexto del DC leído a medias se vuelve a leer; un fallo de `w32tm` (servicio de hora parado) ya no se toma por la fuente horaria; opción 5 en un DC sin servicio DNS propio, con solo servidores DNS IPv6, o con un servidor que responde pero no resuelve el dominio; opción 6: valida los servidores NTP escritos y sale si el emulador PDC no tiene titular; opción 8: antigüedad de la copia en días u horas ("hace 1 días"); Papelera: el cambio queda en el resumen aunque falle la consulta posterior; se ignoran los espacios delante de las respuestas. Probado en Windows Server 2012 R2, 2016, 2019, 2022 y 2025, con RODC, dominio hijo y DCs actualizados en modo de cumplimiento. |
 | v2.1 | Cualquier tecla vuelve al menú tras cada opción; se sale con la 0. Si ADWS aún no atiende el directorio (DC recién arrancado), lo explica y espera en lugar de parar; con ADWS parado en Windows Server 2012 R2, ofrece arrancarlo (antes fallaba la carga del módulo). El comando de ejecución usa la rama `main`: siempre la última versión. |

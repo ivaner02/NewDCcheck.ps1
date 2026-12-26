@@ -15,7 +15,7 @@ En el DC, en una ventana de Windows PowerShell **como administrador**:
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; irm https://raw.githubusercontent.com/ivaner02/NewDCcheck.ps1/main/run.ps1 | iex
 ```
 
-Ejecuta siempre la última versión publicada. Para una concreta, cambia `main` por su etiqueta (por ejemplo, `v5.0`).
+Ejecuta siempre la última versión publicada. Para una concreta, cambia `main` por su etiqueta (por ejemplo, `v5.1`).
 
 - La primera parte activa TLS 1.2, que GitHub exige. Windows Server 2012 R2 y 2016 no lo usan por defecto y, sin ella, la descarga falla con «No se puede crear un canal seguro SSL/TLS».
 - `run.ps1` descarga `ConfigNuevoDC.ps1` en memoria, **verifica su SHA-256** y lo ejecuta. No escribe el script en disco.
@@ -47,9 +47,9 @@ La cabecera muestra el equipo, tus permisos, la versión de Windows, las claves 
 | 1 | **Salud y replicación:** roles FSMO, `dcdiag`, replicación de todos los DCs, SYSVOL (DFSR o FRS), hora, catálogo global, disco y perfil de red | Solo reintenta replicar las particiones con errores de conexión antiguos |
 | 2 | **Crear la cuenta `adm.solitium`**, después de pasar las validaciones de la opción 1. Eliges la OU y si la contraseña se genera (24 caracteres) o la escribes; no caduca. La añade a Domain Admins, Administrators y Group Policy Creator Owners y, si aceptas, en el dominio raíz también a Enterprise Admins y Schema Admins | Sí |
 | 3 | **Papelera de Reciclaje de AD:** la habilita. Es irreversible, así que pide escribir `CONFIRMAR`. Requiere Enterprise Admins y nivel funcional 2008 R2 o superior | Sí |
-| 4 | **Instantáneas de disco** (Versiones anteriores): las habilita en los discos que elijas. Ver [abajo](#instantáneas-de-disco-opción-4) | Sí |
+| 4 | **Instantáneas de disco** (Versiones anteriores): las habilita en los discos que elijas y avisa de las copias perdidas. Ver [abajo](#instantáneas-de-disco-opción-4) | Sí |
 | 5 | **Grupos privilegiados:** cuentas inactivas, deshabilitadas, con contraseña que no caduca o de otro bosque, y grupos que incluyen a cualquiera («Todos», «Usuarios autentificados») | No |
-| 6 | **DNS:** servidores de las tarjetas, reenviadores, registros de los DCs, zonas inversas y PTR, actualizaciones seguras, sitios y subredes, caducidad de registros y restos de DCs retirados | Opcional: zona inversa y registro del PTR |
+| 6 | **DNS:** servidores de las tarjetas, reenviadores, registros de los DCs y los que Windows no ha podido registrar, zonas inversas y PTR, actualizaciones seguras, sitios y subredes, caducidad de registros y restos de DCs retirados | Opcional: zona inversa y registro del PTR |
 | 7 | **Hora:** jerarquía, desfase, NTP externo en el emulador PDC del dominio raíz, sincronización con Hyper-V o VMware y configuración fijada por una GPO | Opcional: jerarquía o NTP externo |
 | 8 | **Seguridad de AD:** unas 30 comprobaciones (directiva de contraseñas, `krbtgt`, delegaciones, contraseñas guardadas en las GPO…), con exportación opcional a CSV | No |
 | 9 | **Copia de seguridad de AD:** última copia de cada partición. En un DC escribible solo da OK si tiene una propia de los últimos 7 días | No |
@@ -86,6 +86,8 @@ Sirven para recuperar archivos borrados o cambiados, no como copia de seguridad:
 
 **En el disco de AD** también se pueden habilitar, pero no lo reviertas a una instantánea ni recuperes de ella la base de datos (`NTDS.dit`): el DC dejaría de replicar bien. Para AD, usa la copia del estado del sistema.
 
+Si Windows ha perdido copias o no ha podido hacerlas (eventos de volsnap), dice cuándo y por qué, y avisa si no queda ninguna anterior.
+
 La opción no cambia ni quita las que ya existen. El horario y el espacio se ajustan en Propiedades del disco > Instantáneas.
 
 ## Protocolos antiguos (opción 11)
@@ -97,22 +99,22 @@ Busca en los registros de eventos de los últimos 7 días de todos los DCs del d
 | Kerberos con RC4 o DES | 4768 y 4769 |
 | Peticiones rechazadas por el cifrado y avisos del KDC | 4768 y 4769 con el error 0xE; 42 y 201 a 209 del KDC (KB5073381) |
 | LDAP sin firma o con contraseña en claro | 2887 y 2888 (resúmenes diarios) y 2889 (por cliente) |
-| NTLMv1 y NTLM | 4624 y 8004 |
+| NTLMv1 y NTLM | 4624 y 8004; 4030 a 4033 para el uso contra otros servidores que el DC valida |
 | SMB1 | 3000 |
 
-Solo da por bueno «ninguno en 7 días» si el registro abarca los 7 días y la auditoría ya estaba activa. Si no hay auditoría dice «sin datos» y explica cómo activarla, pero **no activa nada**. Los eventos 201 a 209 solo los anota un DC con las actualizaciones de enero de 2026 o posteriores.
+Solo da por bueno «ninguno en 7 días» si el registro abarca los 7 días y la auditoría ya estaba activa. Si no hay auditoría dice «sin datos» y explica cómo activarla, pero **no activa nada**. Los eventos 201 a 209 solo los anota un DC con las actualizaciones de enero de 2026 o posteriores. Los 4030 a 4033 tampoco los tienen todos los Windows: el script mira cuáles define cada DC y dice si faltan.
 
 ## Claves AES (opción 100)
 
 Un DC con Windows Server 2025, o uno en el modo de cumplimiento de KB5073381, puede rechazar el inicio de sesión de una cuenta que solo tiene claves RC4, **aunque la contraseña sea correcta** («La credencial no es válida»). Le pasa a las cuentas cuya contraseña no se ha cambiado nunca en un DC con Windows Server 2008 o posterior. Es típico del Administrador de dominios que vienen de Windows Server 2003.
 
-El script lo comprueba al arrancar para tu cuenta y para `krbtgt`, y lo muestra en la cabecera: «sí», «NO» o «dudoso».
+El script lo comprueba al arrancar para tu cuenta y para `krbtgt`, y lo muestra en la cabecera: «sí», «sí (deducido)», «NO» o «dudoso».
 
 - **Tu cuenta:** la opción 100 pide la contraseña actual, la comprueba y vuelve a poner la misma. Lo dudoso se trata como un NO: regenerarlas no afecta a los servicios ni a las sesiones. Requiere un DC escribible del dominio de la cuenta y Domain Admins. Si el emulador PDC tiene una contraseña más reciente, se detiene para no deshacer el cambio.
-- **`krbtgt`:** el script no la toca. La opción 10 explica el procedimiento: restablecerla una vez en un DC escribible, esperar a la replicación y no repetirlo antes de 10 horas.
+- **`krbtgt`:** el script no la toca. La opción 10 explica el procedimiento: restablecerla una vez en un DC escribible, esperar a la replicación y no repetirlo antes de que caduquen los tickets (10 horas, o más si la directiva del dominio los alarga). Si se acaba de cambiar, lo avisa.
 - **El resto de las cuentas:** las que no tienen claves AES salen en la opción 8, y las privilegiadas, también en la 10.
 
-Para saberlo no lee las claves, porque exigiría replicar secretos. Mira primero lo que ha anotado el KDC del DC (cifrado de los tickets, claves disponibles en el evento 4768 y evento 42). Solo si no hay nada posterior al último cambio de contraseña lo deduce de las fechas, y dice que es deducido.
+Para saberlo no lee las claves, porque exigiría replicar secretos. Mira primero lo que ha anotado el KDC del DC (cifrado de los tickets, claves disponibles en los eventos 4768, 202, 204, 207 y 209, y evento 42). Solo si no hay nada posterior al último cambio de contraseña lo deduce de las fechas, y dice que es deducido.
 
 ## Perfil de red (opción 101)
 
@@ -130,21 +132,21 @@ No quita la causa: si pasa en cada arranque, revisa el orden de los servidores D
 
 Desde el DC nuevo, lee el antiguo por WinRM. Si no responde, se puede ejecutar el script en el propio DC antiguo.
 
-- **Lo que tiene:** roles que no son de AD (DHCP, entidad certificadora, NPS, impresión, DFS, IIS, WSUS, Entra Connect…), agentes de copia, recursos compartidos, impresoras, zonas DNS que no están en AD (se pierden al degradarlo), reenviadores condicionales y SPN no estándar.
+- **Lo que tiene:** roles que no son de AD (DHCP, entidad certificadora, NPS, impresión, DFS, IIS, WSUS, Entra Connect…), agentes de copia, recursos compartidos, impresoras, zonas DNS que no están en AD (se pierden al degradarlo), reenviadores condicionales, SPN no estándar y servidores a los que deja copiar sus zonas DNS (transferencia de zona).
 - **Lo que apunta a él,** por su nombre o su IP: scripts, carpetas y perfiles de los usuarios, GPO, NETLOGON, registros y delegaciones DNS, destinos DFS y la configuración de los demás DCs (DNS, hora y DHCP).
-- **Quién lo sigue usando:** autenticaciones de los últimos 7 días y sesiones SMB abiertas.
+- **Quién lo sigue usando:** autenticaciones de los últimos 7 días, sesiones SMB abiertas, quién entra en él con NTLM (4624) y qué contraseñas NTLM valida (4776).
 - **Qué falta en este DC:** zonas, reenviadores, archivos de NETLOGON, versiones de las GPO, catálogo global, endurecimiento y servicios parados.
 
 ## Retirada de DCs (opción 103)
 
 Busca lo que queda de un DC ya degradado, retirado a la fuerza o apagado sin degradar:
 
-- **AD:** NTDS Settings, objeto de servidor, conexiones de replicación, cuenta de equipo y rutas de los usuarios que apuntan a él.
+- **AD:** NTDS Settings, objeto de servidor, conexiones de replicación, cuenta de equipo, roles FSMO y particiones DNS a su nombre, grupos de replicación DFS y rutas de los usuarios que apuntan a él.
 - **DNS:** registros SRV, A, NS, alias `_msdcs`, PTR y delegaciones.
 - **Los DCs que siguen:** servidores DNS, reenviadores, zonas con su IP como maestro, hora y DHCP.
 - **GPO, NETLOGON y DFS** que lo nombran o usan su IP.
 
-Termina con «retirada LIMPIA» o con lo que queda y cómo quitarlo. Si no ha podido leer algo, no dice LIMPIA e indica qué falta.
+Termina con «retirada LIMPIA» o con lo que queda y cómo quitarlo. Si no ha podido leer algo, no dice LIMPIA e indica qué falta. De un DC que no responde da también su último rastro en AD, que es un indicio y no una prueba de que ya no exista.
 
 **Antes de borrar nada:**
 
@@ -192,12 +194,14 @@ Termina con «retirada LIMPIA» o con lo que queda y cómo quitarlo. Si no ha po
 
 **Sin probar con un caso real**
 
-- **Instantáneas (4):** que se ejecuten solas a su hora. Se ha comprobado que la tarea queda programada y se ha lanzado a mano.
-- **DNS (6):** la elección de servidor DNS en un DC con varias tarjetas de red.
+- **Instantáneas (4):** que se ejecuten solas a su hora. Se ha comprobado que la tarea queda programada y se ha lanzado a mano. De los eventos de copias perdidas solo se ha visto el 36.
+- **DNS (6):** la elección de servidor DNS en un DC con varias tarjetas de red, y los eventos del cliente DNS (8003 a 8020).
 - **Exchange (10).**
-- **Protocolos antiguos (11):** tráfico real de NTLMv1, eventos 201 a 209 del KDC y resumen 2888 de LDAP.
+- **Protocolos antiguos (11):** tráfico real de NTLMv1, eventos 201 y 206 a 209 del KDC, 4032 y 4033 de NTLM y resumen 2888 de LDAP.
 - **Perfil Público en Windows Server 2022 y 2025 (101):** se simuló el perfil, y los pasos se ejecutaron de verdad.
 - **Retirada (103):** volver a promover un DC con el mismo nombre y Microsoft Entra Kerberos en un dominio sincronizado. Antes de borrar algo con «AzureAD» en el nombre, compruébalo con `Get-AzureADKerberosServer`.
+- **Objetos duplicados (`CNF`) de un DC (1 y 103).**
+- **SYSVOL con FRS y DCs con Windows Server 2022 o 2025 (1 y 10):** que la migración los deje parados está documentado solo para 2019. En 2022 y 2025 es una suposición, y sale como AVISO.
 - **Eventos:** SYSVOL parado (2213 y 4012 de DFSR) y evento 42 del KDC.
 - **Cuentas:** equipos con «contraseña no requerida» sin usar, Administrador integrado deshabilitado y cuenta de otro bosque con el nombre traducido.
 
@@ -214,6 +218,7 @@ Cada acción queda en un log, cuya ruta se muestra al salir. Las contraseñas nu
 
 | Versión | Cambios |
 |---|---|
+| v5.1 | Revisión completa del código. **Retirada de DCs (103):** ya no aconseja borrar un DC en marcha cuya cuenta no se ha podido leer, ni da por «LIMPIA» la de uno que sigue encendido o que conserva roles FSMO. **`krbtgt`:** avisa si se acaba de cambiar y usa la vida de los tickets del dominio. **Copia de seguridad (9):** no da por restaurable una más antigua que la vida útil de los objetos eliminados. **Resumen (R):** una sección por cada DC revisado. **Novedades:** registros DNS fallidos (6), copias perdidas (4), NTLM contra otros servidores (11), y transferencias de zona y uso de NTLM (102) |
 | v5.0 | **Opción 4 nueva:** instantáneas de disco. Las opciones 4 a 10 pasan a ser de la 5 a la 11. **Retirada de DCs (103):** corrige casos en los que aconsejaba retirar o borrar un DC en marcha: si el aislado es este DC, si otro DC tiene el mismo nombre corto o si se ha renombrado. **`krbtgt`:** ya no aconseja restablecerla otra vez por un evento anterior a la llegada de la contraseña nueva. **Zonas inversas (6):** antes de crear una, avisa si no ha podido leer las que hay o si ya la da otro DNS. **Hora (7):** comprueba la fuente después del cambio. **Claves AES (100):** no repone una contraseña antigua. Además, más casos en los que lo no leído salía como correcto |
 | v4.2 | Revisión completa del código, para no dar un OK sin haber leído los datos ni un FALLO sin motivo. La opción 102 mira también DHCP, DFS, delegaciones DNS y la configuración de los demás DCs. La 103 reconoce Microsoft Entra Kerberos |
 | v4.1 | Opción 103 (retirada de DCs). Claves AES comprobadas en el KDC antes que deducidas |

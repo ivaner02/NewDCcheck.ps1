@@ -144,10 +144,11 @@ function Test-Prerequisites {
                 Start-Service -Name ADWS -ErrorAction Stop
                 # El servicio tarda unos segundos en atender en el puerto 9389
                 $clock = [System.Diagnostics.Stopwatch]::StartNew()
-                $adwsListening = Test-TcpPort -ComputerName 'localhost' -Port 9389
+                # NoRecord: si tarda en arrancar, no debe quedar en el resumen como un puerto que no responde
+                $adwsListening = Test-TcpPort -ComputerName 'localhost' -Port 9389 -NoRecord
                 while (-not $adwsListening -and $clock.Elapsed.TotalSeconds -lt 60) {
                     Start-Sleep -Seconds 3
-                    $adwsListening = Test-TcpPort -ComputerName 'localhost' -Port 9389
+                    $adwsListening = Test-TcpPort -ComputerName 'localhost' -Port 9389 -NoRecord
                 }
                 if ($adwsListening) { Write-Status OK "servicio ADWS en marcha." -Indent 0 }
                 else { Write-Status INFO "servicio ADWS arrancado, pero aún no responde en el puerto 9389." -Indent 0 }
@@ -295,6 +296,27 @@ function Import-ADModule {
 function Test-DcdiagFailedLine {
     param([string[]]$Lines)
     return @($Lines | Where-Object { "$_" -match '^\s*\.{5,}' }).Count -gt 0
+}
+
+# Con /q no se ve si una prueba se ha superado: sin /q, dcdiag da una línea de resultado con su nombre (la de FsmoCheck puede
+# llamarla LocatorCheck). Con un nombre de DC largo se parte: se mira junto con la siguiente. 'NoHecha': dcdiag da el resultado de
+# otras (siempre hace antes Connectivity), pero no el de esta. Vacío: no da ninguno
+function Get-DcdiagOutcome {
+    param([string]$Test)
+    $names = if ($Test -eq 'FsmoCheck') { 'FsmoCheck|LocatorCheck' } else { [regex]::Escape($Test) }
+    $lines = @(& dcdiag "/test:$Test" 2>&1 | Where-Object { "$_" -match '\S' } | ForEach-Object { "$_".Trim() })
+    $outcome = $null
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -notmatch '^\.{5,}') { continue }
+        if (-not $outcome) { $outcome = 'NoHecha' }
+        $next = if ($i + 1 -lt $lines.Count -and $lines[$i + 1] -notmatch ':|^\.{5,}') { $lines[$i + 1] } else { '' }
+        $text = "$($lines[$i]) $next | $($lines[$i])$next"
+        if ($text -notmatch "\b($names)\b") { continue }
+        if ($text -match '\bno\s*super|fail') { return 'Fallida' }
+        if ($text -match 'super|pass') { $outcome = 'Superada' }
+        elseif ($outcome -ne 'Superada') { return $null }
+    }
+    return $outcome
 }
 
 # Avisos conocidos de una prueba superada, que no impiden que el DC funcione: el catálogo global sin terminar (Advertising) y el
@@ -1390,6 +1412,7 @@ function Test-TcpPort {
 function Get-DCReachability {
     param([Parameter(Mandatory)][string]$ComputerName)
     $script:StoppedAd.Remove($ComputerName.ToLowerInvariant())
+    $script:AlivePorts.Remove($ComputerName.ToLowerInvariant())
     $adws = Test-TcpPort -ComputerName $ComputerName -Port 9389
     if (Test-TcpPort -ComputerName $ComputerName -Port 389) { return $(if ($adws) { 'Up' } else { 'NoADWS' }) }
     if (-not $adws) { return 'Down' }
@@ -1408,6 +1431,19 @@ function Get-DownPortsText {
     param([Parameter(Mandatory)][string]$ComputerName)
     if ($script:StoppedAd[$ComputerName.ToLowerInvariant()]) { return 'no contesta por LDAP, 389, aunque ADWS, 9389, siga contestando' }
     return 'ni por LDAP, 389, ni por ADWS, 9389'
+}
+
+# Por qué puerto contesta un DC que no lo hace ni por LDAP ni por ADWS: con el servicio de AD parado o en modo de restauración, el
+# cortafuegos de Windows no contesta en esos dos, y parece apagado. '' si tampoco contesta por SMB ni por RPC. Se recuerda hasta
+# que Get-DCReachability lo vuelve a mirar: el motivo se pide varias veces seguidas
+$script:AlivePorts = @{}
+function Get-AlivePortText {
+    param([Parameter(Mandatory)][string]$ComputerName)
+    $key = $ComputerName.ToLowerInvariant()
+    if (-not $script:AlivePorts.ContainsKey($key)) {
+        $script:AlivePorts[$key] = if (Test-TcpPort -ComputerName $ComputerName -Port 445 -NoRecord) { 'SMB, 445' } elseif (Test-TcpPort -ComputerName $ComputerName -Port 135 -NoRecord) { 'RPC, 135' } else { '' }
+    }
+    return $script:AlivePorts[$key]
 }
 
 # Motivo que se muestra para un DC que no responde. Si su nombre no se resuelve en DNS desde aquí, puede estar encendido:
@@ -1430,6 +1466,7 @@ function Get-DCDownReason {
     $reason = if ($script:StoppedAd[$key]) { "está encendido, pero su servicio de AD (NTDS) no está en marcha (error $($script:StoppedAd[$key]) al preguntarle por ADWS): mira en él si está parado o si ha arrancado en modo de restauración (DSRM)" }
               elseif ($resolved -and $refused -and $silentAt.Count -gt 0) { "de sus direcciones en DNS, $(Join-SpanishList $refusedBy) rechaza$(if ($refusedBy.Count -gt 1) { 'n' }) la conexión y $(Join-SpanishList $silentAt) no contesta$(if ($silentAt.Count -gt 1) { 'n' }): puede que este DC esté encendido con el servicio de AD parado, o que esté apagado y la que rechaza sea ahora de otro equipo. Mira qué equipo tiene cada una y corrige sus registros en DNS" }
               elseif ($resolved -and $refused) { 'el equipo que tiene su IP está encendido, pero rechaza la conexión: mira en él si el servicio de AD (NTDS) está parado, si ha arrancado en modo de restauración (DSRM) o si ya no es un DC; también puede rechazarla un cortafuegos' }
+              elseif ($resolved -and ($alivePort = Get-AlivePortText -ComputerName $ComputerName)) { "el equipo que tiene su IP está encendido (contesta por $alivePort): mira en él si el servicio de AD (NTDS) está parado, si ha arrancado en modo de restauración (DSRM) o si ya no es un DC; también puede ser que un cortafuegos corte LDAP y ADWS" }
               elseif ($resolved) { 'apagado, sin red o bloqueado por un cortafuegos' }
               elseif ($timedOut) { "los servidores DNS no han contestado a tiempo por su nombre, así que puede estar encendido: comprueba que responden los que usa este DC y los reenviadores hacia su dominio$dnsOption" }
               # En el dominio de este DC, lo normal es que falte su registro o falle el DNS, no los reenviadores
@@ -1721,6 +1758,14 @@ function Get-DownOffsetText {
     return ''
 }
 
+# Lo que se puede decir de una fuente a la que no se ha podido medir el desfase. Solo si se le ha preguntado y no contesta se deduce
+# que este DC va por su cuenta; si no se ha llegado a preguntar (su nombre no se resuelve, w32tm ha fallado), no se sabe
+function Get-UnmeasuredSourceText {
+    param([Parameter(Mandatory)]$Ntp)
+    if ("$($Ntp.Reason)" -like 'no contesta por NTP*') { return ' ni da la hora por NTP: mientras no vuelva, se deduce que este DC mantiene la hora por su cuenta (la fuente que usa ahora: w32tm /query /status)' }
+    return ", y no se ha podido comprobar si da la hora por NTP ($($Ntp.Reason)): la fuente que usa ahora este DC se ve con w32tm /query /status"
+}
+
 # Qué hora lleva este DC cuando su fuente no responde por LDAP ni por ADWS: puede seguir dando la hora (UDP 123), así que se le
 # pregunta (unos 4 s si no contesta). Text va detrás de «no responde (motivo)»; Level, según el desfase; Measured: si se ha medido;
 # Advice: cómo buscar otra fuente ($What), o por qué no serviría con un desfase tan grande
@@ -1728,7 +1773,7 @@ function Get-DownTimeSource {
     param([Parameter(Mandatory)][string]$ComputerName, [string]$What = 'otro DC')
     $ntp = Get-NtpOffset -Computer $ComputerName
     $advice = "Para que busque $($What): w32tm /resync /rediscover."
-    if ($null -eq $ntp.Offset) { return [PSCustomObject]@{ Text = ' ni da la hora por NTP: este DC mantiene la hora por su cuenta hasta que vuelva'; Level = 'AVISO'; Measured = $false; Advice = $advice } }
+    if ($null -eq $ntp.Offset) { return [PSCustomObject]@{ Text = (Get-UnmeasuredSourceText $ntp); Level = 'AVISO'; Measured = $false; Advice = $advice } }
     $jumpText = Get-TimeJumpText -Offset $ntp.Offset
     return [PSCustomObject]@{
         Text     = ", aunque sí da la hora por NTP (desfase: $($ntp.Text)$(Get-DownOffsetText $ntp.Offset)): este DC puede seguir tomándola de él"
@@ -2884,10 +2929,11 @@ function Get-KerberosTicketHours {
 $script:KrbtgtWait = $null
 function Get-KrbtgtWait {
     if ($script:KrbtgtWait) { return $script:KrbtgtWait }
-    $wait = [PSCustomObject]@{ Hours = 10; Note = '' }
+    $wait = [PSCustomObject]@{ Hours = 10; Note = ''; NoExpiry = $false }
     try {
         $hours = Get-KerberosTicketHours
-        if ($hours -eq 0) { $wait.Note = ' (como mínimo: vuestra directiva no pone caducidad a los tickets)' }
+        # Sin caducidad no hay un plazo tras el que otro cambio sea seguro: se dice, y no se inventa otro
+        if ($hours -eq 0) { $wait.NoExpiry = $true; $wait.Note = ' (como mínimo: vuestra directiva no pone caducidad a los tickets, y ni así es seguro; los anteriores valen hasta que se cierra la sesión o se reinicia el equipo)' }
         elseif ($hours -gt 10) { $wait.Hours = $hours; $wait.Note = ' (la vida máxima de los tickets en vuestra directiva)' }
         Write-Log INFO "Vida máxima de los tickets Kerberos en la directiva de este equipo: $(if ($hours -eq 0) { 'sin límite' } else { "$hours h" })."
     }
@@ -2901,27 +2947,34 @@ function Get-KrbtgtWait {
 
 # krbtgt cambiada hace menos de lo que puede durar un ticket (Get-KrbtgtWait): otro cambio en ese plazo invalidaría los tickets
 # en vigor. Texto para decirlo; '' si no es el caso o no se sabe cuándo se cambió.
-# -Where: el DC en que se cambió, si el cambio aún no ha llegado a este (entonces se dice aunque no sea reciente)
+# El plazo cuenta desde que el cambio llega a todos los DCs: hasta entonces, el que tiene la anterior sigue emitiendo tickets con ella.
+# -Where: el DC en que se cambió, si el cambio aún no ha llegado a este. -Change: lo que da Get-KrbtgtLastChange, con los DCs a los
+# que no ha llegado y cuándo pudo llegar al último. Mientras falte alguno se dice, aunque el cambio no sea reciente
 function Get-KrbtgtRecentChangeText {
-    param($PasswordLastSet, [string]$Where)
+    param($PasswordLastSet, [string]$Where, $Change)
+    if (-not $PasswordLastSet) { return '' }
     $wait = Get-KrbtgtWait
-    $recent = $PasswordLastSet -and $PasswordLastSet -gt (Get-Date).AddHours(-$wait.Hours)
-    if (-not $PasswordLastSet -or (-not $recent -and -not $Where)) { return '' }
-    if ($Where -and -not (Test-FutureDate $PasswordLastSet)) {
-        return "Se cambió el $($PasswordLastSet.ToString('dd/MM/yyyy HH:mm')) en $Where y el cambio aún no ha llegado a este DC. NO la restablezcas otra vez$(if ($recent) { " antes del $($PasswordLastSet.AddHours($wait.Hours).ToString('dd/MM/yyyy HH:mm'))$($wait.Note): invalidaría los tickets en vigor. Comprueba" } else { ': comprueba' }) antes que este DC replica bien"
+    $missing = @(@(if ($Where) { 'este DC' }) + @($Change.Behind) | Where-Object { $_ })
+    $arrival = if ($Change.Arrival -and $Change.Arrival -gt $PasswordLastSet.AddMinutes(5)) { $Change.Arrival } else { $PasswordLastSet }
+    if ($missing.Count -eq 0 -and $arrival -le (Get-Date).AddHours(-$wait.Hours)) { return '' }
+    $setText = $PasswordLastSet.ToString('dd/MM/yyyy HH:mm')
+    if (Test-FutureDate $PasswordLastSet) { return "Su último cambio$(if ($Where) { ", que está en $Where y aún no ha llegado a este DC," }) tiene una fecha futura ($setText) y no se sabe cuándo fue. Si ha sido en las últimas $($wait.Hours) horas$($wait.Note), NO la restablezcas otra vez todavía: invalidaría los tickets en vigor" }
+    if ($missing.Count -gt 0) {
+        $missingText = Join-SpanishList $missing -Max 5
+        return "Se cambió el $setText$(if ($Where) { " en $Where" }) y el cambio aún no ha llegado a $missingText. NO la restablezcas otra vez hasta $($wait.Hours) horas$($wait.Note) después de que llegue a todos los DCs: invalidaría los tickets en vigor. Comprueba antes que $missingText replica$(if ($missing.Count -gt 1) { 'n' }) bien"
     }
-    if (Test-FutureDate $PasswordLastSet) { return "Su último cambio$(if ($Where) { ", que está en $Where y aún no ha llegado a este DC," }) tiene una fecha futura ($($PasswordLastSet.ToString('dd/MM/yyyy HH:mm'))) y no se sabe cuándo fue. Si ha sido en las últimas $($wait.Hours) horas$($wait.Note), NO la restablezcas otra vez todavía: invalidaría los tickets en vigor" }
-    return "Se cambió el $($PasswordLastSet.ToString('dd/MM/yyyy HH:mm')). NO la restablezcas otra vez antes del $($PasswordLastSet.AddHours($wait.Hours).ToString('dd/MM/yyyy HH:mm'))$($wait.Note): invalidaría los tickets en vigor"
+    return "Se cambió el $setText$(if ($arrival -ne $PasswordLastSet) { " y el cambio llegó a $($Change.ArrivalAt) como muy tarde el $($arrival.ToString('dd/MM/yyyy HH:mm')) (no consta la hora exacta)" }). NO la restablezcas otra vez antes del $($arrival.AddHours($wait.Hours).ToString('dd/MM/yyyy HH:mm'))$($wait.Note): $(if ($arrival -ne $PasswordLastSet) { 'podría invalidar' } else { 'invalidaría' }) los tickets en vigor"
 }
 
 # Último cambio de la contraseña de krbtgt, mirado también en los demás DCs escribibles: el de otro DC puede no haber llegado a
 # este, y pedir uno más dejaría sin valor los tickets en vigor. Where: el DC que tiene una más nueva ('' si es la de este);
-# Unread: los DCs en que no se ha podido leer.
+# Unread: los DCs en que no se ha podido leer; Behind: los demás DCs que siguen con una anterior; Arrival y ArrivalAt: cuándo y en
+# qué DC pudo llegar por última vez. No pudo llegar después de whenChanged, que es de cada DC (la última vez que escribió esa
+# cuenta); la mueve cualquier otro cambio de krbtgt, y entonces solo hace esperar unas horas de más.
 function Get-KrbtgtLastChange {
     param($PasswordLastSet)
-    $last = [PSCustomObject]@{ Time = $PasswordLastSet; Where = ''; Unread = @() }
-    # Recién cambiada en este DC: ya se dice que se espere
-    if ($PasswordLastSet -and $PasswordLastSet -gt (Get-Date).AddHours(-(Get-KrbtgtWait).Hours)) { return $last }
+    $last = [PSCustomObject]@{ Time = $PasswordLastSet; Where = ''; Unread = @(); Behind = @(); Arrival = $null; ArrivalAt = '' }
+    $copies = New-Object System.Collections.Generic.List[object]
     try {
         $identity = "$((Get-ADDomain -ErrorAction Stop).DomainSID.Value)-502"
         $localName = Get-LocalFqdn
@@ -2932,22 +2985,40 @@ function Get-KrbtgtLastChange {
         $last.Unread = @('los demás DCs')
         return $last
     }
+    # Cuándo pudo llegar a este DC
+    try {
+        $own = Get-ADUser -Identity $identity -Properties PasswordLastSet, whenChanged -Server $localName -ErrorAction Stop
+        if ($own -and $own.whenChanged -and -not (Test-FutureDate $own.whenChanged)) { $copies.Add([PSCustomObject]@{ Name = 'este DC'; Set = $PasswordLastSet; Changed = $own.whenChanged }) }
+        else { throw 'sin una fecha válida' }
+    }
+    catch {
+        Write-Log INFO "krbtgt: no se ha podido leer en este DC cuándo le llegó el último cambio de su contraseña: $($_.Exception.Message)"
+        $last.Unread += 'este DC'
+    }
     foreach ($dc in $others) {
         $short = $dc.Split('.')[0]
         try {
             if ((Get-DCReachability -ComputerName $dc) -ne 'Up') { throw 'no responde por ADWS (9389)' }
-            $copy = Get-ADUser -Identity $identity -Properties PasswordLastSet -Server $dc -ErrorAction Stop
+            $copy = Get-ADUser -Identity $identity -Properties PasswordLastSet, whenChanged -Server $dc -ErrorAction Stop
             $there = $copy.PasswordLastSet
             if (-not $there) { throw 'no se ha podido leer la fecha' }
+            if ($copy.whenChanged -and (Test-FutureDate $copy.whenChanged)) { throw "la fecha en que recibió el último cambio es futura ($($copy.whenChanged.ToString('dd/MM/yyyy HH:mm')))" }
             # La fecha de la cuenta puede ser posterior al último cambio (Get-RealPasswordDate), y entonces no es un cambio sin replicar
-            if (-not $last.Time -or $there -gt $last.Time) { $there = Get-RealPasswordDate -PasswordLastSet $there -Metadata (Get-PasswordMetadata -DistinguishedName "$($copy.DistinguishedName)" -Server $dc) }
-            if (-not $last.Time -or $there -gt $last.Time) { $last.Time = $there; $last.Where = $short }
+            if (-not $PasswordLastSet -or [Math]::Abs(($there - $PasswordLastSet).TotalSeconds) -gt 60) { $there = Get-RealPasswordDate -PasswordLastSet $there -Metadata (Get-PasswordMetadata -DistinguishedName "$($copy.DistinguishedName)" -Server $dc) }
+            $copies.Add([PSCustomObject]@{ Name = $short; Set = $there; Changed = $copy.whenChanged })
+            if (-not $last.Time -or $there -gt $last.Time.AddSeconds(60)) { $last.Time = $there; $last.Where = $short }
         }
         catch {
             Write-Log INFO "krbtgt: no se ha podido leer en $short cuándo se cambió su contraseña: $($_.Exception.Message)"
             $last.Unread += $short
         }
     }
+    foreach ($copy in $copies) {
+        if (-not $last.Time) { break }
+        if (-not $copy.Set -or $copy.Set -lt $last.Time.AddSeconds(-60)) { if ($copy.Name -ne 'este DC') { $last.Behind += $copy.Name } }
+        elseif ($copy.Changed -and (-not $last.Arrival -or $copy.Changed -gt $last.Arrival)) { $last.Arrival = $copy.Changed; $last.ArrivalAt = $copy.Name }
+    }
+    if ($last.Behind.Count -gt 0) { Write-Log INFO "krbtgt: el último cambio de su contraseña ($($last.Time.ToString('dd/MM/yyyy HH:mm'))) no ha llegado a $($last.Behind -join ', ')." }
     if ($last.Where) { Write-Log INFO "krbtgt: la contraseña más reciente es la de $($last.Where) ($($last.Time.ToString('dd/MM/yyyy HH:mm'))) y no ha llegado a este DC." }
     return $last
 }
@@ -2957,27 +3028,28 @@ function Get-KrbtgtUnreadText {
     param($Change)
     $unread = @($Change.Unread | Where-Object { $_ })
     if ($unread.Count -eq 0) { return '' }
-    return "No se ha podido leer en $(Join-SpanishList $unread -Max 5) si se ha cambiado hace poco: compruébalo allí antes de restablecerla"
+    return "No se ha podido leer en $(Join-SpanishList $unread -Max 5) si se ha cambiado hace poco ni cuándo llegó allí el último cambio: compruébalo antes de restablecerla"
 }
 
 # Cómo regenerar las claves de krbtgt. El script no lo hace: afecta a los tickets de todo el dominio.
 # A qué hay que esperar antes de tocar nada, para seguir la frase de Get-KrbtgtRecentChangeText
 function Get-KrbtgtWaitText {
     param($Change)
-    if (-not $Change.Where) { return 'pasado ese plazo' }
-    return "cuando ese cambio haya llegado a este DC$(if ((Test-FutureDate $Change.Time) -or $Change.Time -gt (Get-Date).AddHours(-(Get-KrbtgtWait).Hours)) { ' y haya pasado ese plazo' })"
+    if (-not $Change.Where -and @($Change.Behind | Where-Object { $_ }).Count -eq 0) { return 'pasado ese plazo' }
+    return 'cuando ese cambio haya llegado a todos los DCs y haya pasado ese plazo'
 }
 
 function Show-KrbtgtAesGuidance {
     param([string]$Reason, [int]$Indent = 0, [switch]$Doubt, [switch]$RaiseLevel, $PasswordLastSet, $Change)
     $pad = ' ' * $Indent
     if (-not $Change) { $Change = Get-KrbtgtLastChange -PasswordLastSet $PasswordLastSet }
-    $recentText = Get-KrbtgtRecentChangeText $Change.Time $Change.Where
+    $recentText = Get-KrbtgtRecentChangeText $Change.Time $Change.Where $Change
     $unreadText = Get-KrbtgtUnreadText $Change
     $waitText = Get-KrbtgtWaitText $Change
     if ($Doubt) {
         Write-Host "${pad}AVISO: no se puede asegurar que la cuenta krbtgt de este dominio tenga claves AES: $Reason." -ForegroundColor Yellow
-        if (-not $recentText) { Write-Host "${pad}       Ante la duda, conviene restablecerla una vez: es seguro si se hace una sola vez y la replicación funciona." -ForegroundColor Yellow }
+        if (-not $recentText -and (Get-KrbtgtWait).NoExpiry) { Write-Host "${pad}       Ante la duda, conviene restablecerla una vez, con la replicación funcionando. Vuestra directiva no pone caducidad a los tickets:$(if ($Change.Time) { " los emitidos antes del $($Change.Time.ToString('dd/MM/yyyy HH:mm')), si queda alguno en uso, dejarían de valer." } else { ' los emitidos antes del cambio anterior, si queda alguno en uso, dejarían de valer.' })" -ForegroundColor Yellow }
+        elseif (-not $recentText) { Write-Host "${pad}       Ante la duda, conviene restablecerla una vez: es seguro si se hace una sola vez y la replicación funciona." -ForegroundColor Yellow }
     }
     elseif ($RaiseLevel) {
         Write-Host "${pad}AVISO: el KDC de este dominio no usa claves AES para krbtgt: $Reason." -ForegroundColor Yellow
@@ -3013,7 +3085,7 @@ function Show-KrbtgtAesGuidance {
     Write-Host "${pad}           Características avanzadas > Users > krbtgt > Restablecer contraseña. Lo que escribas da igual: AD pone una"
     Write-Host "${pad}           contraseña aleatoria y genera sus claves AES."
     Write-Host "${pad}        3. Espera a que el cambio replique a todos los DCs y repite esta comprobación."
-    Write-Host "${pad}        No la restablezcas una segunda vez antes de $((Get-KrbtgtWait).Hours) horas$((Get-KrbtgtWait).Note):"
+    Write-Host "${pad}        No la restablezcas una segunda vez antes de $((Get-KrbtgtWait).Hours) horas$((Get-KrbtgtWait).Note), contadas desde que haya llegado a todos los DCs:"
     Write-Host "${pad}        invalidaría los tickets en vigor y fallarían inicios de sesión en todo el dominio. El script no lo hace por ti por eso mismo."
     Write-Host "${pad}       Manual de Microsoft: $script:AesKrbtgtManualUrl" -ForegroundColor DarkCyan
     Write-Log AVISO "krbtgt: $(if ($Doubt) { 'puede no tener claves AES' } elseif ($RaiseLevel) { 'el KDC de este dominio no usa sus claves AES' } else { 'no tiene claves AES' }) ($Reason): se muestra el procedimiento para $(if ($RaiseLevel) { 'subir el nivel funcional y, si hace falta, ' })restablecerla."
@@ -3174,7 +3246,7 @@ function Invoke-AesKeyRegeneration {
     Add-SessionChange "Claves AES de '$($status.UserName)' regeneradas en $server (misma contraseña; cambia solo su fecha)."
     $status = Update-SessionAesStatus
     if ($status.User.State -eq 'Yes') {
-        Write-Status OK "claves AES generadas para $($status.UserName) en $server (misma contraseña). La opción 100 desaparece del menú." -Indent 0
+        Write-Status OK "contraseña de $($status.UserName) restablecida con su mismo valor en $server. Con eso Windows genera sus claves AES (se da por hecho: no se pueden leer). La opción 100 desaparece del menú." -Indent 0
     }
     else {
         Write-Status AVISO "contraseña restablecida, pero la comprobación aún no la da por buena ($($status.User.Reason))." -Indent 0
@@ -3628,9 +3700,23 @@ function Get-RpcPortRange {
     return $range
 }
 
-# Si un filtro de puertos de una regla de firewall cubre un puerto y protocolo de $script:DcFirewallPorts
+# Puertos fijos de RPC de AD y de Netlogon, si se han configurado en el registro: con el de AD, la replicación va por él y no
+# por un puerto dinámico. Solo cuentan desde que el servicio arranca con ellos, o sea, si alguien escucha ahí.
+function Get-DcFixedRpcPorts {
+    $services = 'HKLM:\SYSTEM\CurrentControlSet\Services'
+    foreach ($fixed in @(@("$services\NTDS\Parameters", 'TCP/IP Port', 'replicación de AD (puerto fijo)', 'NTDS'), @("$services\Netlogon\Parameters", 'DCTcpipPort', 'Netlogon (puerto fijo)', 'Netlogon'))) {
+        $value = Get-RegistryValueOrNull $fixed[0] $fixed[1]
+        if ("$value" -notmatch '^\d+$' -or [long]$value -lt 1 -or [long]$value -gt 65535) { continue }
+        $listening = try { @(Get-NetTCPConnection -State Listen -LocalPort ([int]$value) -ErrorAction Stop).Count -gt 0 } catch { if ("$($_.CategoryInfo.Category)" -eq 'ObjectNotFound') { $false } else { $null } }
+        if ($listening -eq $false) { Write-Log INFO "Firewall: $($fixed[1]) = $value, pero nadie escucha en ese puerto: no se tiene en cuenta."; continue }
+        [PSCustomObject]@{ Port = "$value"; Protocol = 'TCP'; Name = $fixed[2]; Program = 'lsass.exe'; Service = $fixed[3]; Rpc = $true }
+    }
+}
+
+# Si un filtro de puertos de una regla de firewall cubre un puerto y protocolo de $script:DcFirewallPorts. Rpc: es un puerto
+# fijo de RPC, que también abre la palabra clave 'RPC' (comprobado en el laboratorio el 28/12).
 function Test-FirewallFilterCovers {
-    param($Filter, [string]$Port, [string]$Protocol)
+    param($Filter, [string]$Port, [string]$Protocol, [bool]$Rpc)
     if (-not $Filter) { return $false }
     $ruleProtocol = "$($Filter.Protocol)"
     $protocolNumber = @{ TCP = '6'; UDP = '17' }[$Protocol]
@@ -3654,6 +3740,7 @@ function Test-FirewallFilterCovers {
         $text = "$localPort"
         if ($text -eq 'Any') { return $true }
         if ($Port -eq '135' -and $text -eq 'RPCEPMap') { return $true }
+        if ($Rpc -and $text -eq 'RPC') { return $true }
         if ($text -match '^(\d+)-(\d+)$') {
             if ([int]$Port -ge [int]$Matches[1] -and [int]$Port -le [int]$Matches[2]) { return $true }
             continue
@@ -3682,12 +3769,12 @@ function Test-FirewallRuleIsForOther {
 # Puertos de un DC que el perfil de firewall de la tarjeta bloquea ahora y que el perfil Dominio permitiría (Blocked; los
 # que solo permitiría para algunas direcciones, también en DomainPartial), y los que ahora solo están abiertos para algunas
 # direcciones y con el perfil Dominio estarían abiertos para todas (Partial). Unknown: los que dependen de una regla sin su
-# filtro de direcciones, de los que no se sabe a quién se abren. Es una
+# filtro de direcciones, de los que no se sabe a quién se abren. Excluded: el perfil no filtra esa tarjeta (Alias). Es una
 # predicción a partir de las reglas efectivas (locales y de GPO), no una prueba de red: no ve firewalls de terceros ni
 # reglas IPsec. Una regla de bloqueo para unas direcciones no cierra el puerto a las demás. Compatible con PowerShell 3.0.
 function Get-FirewallProfileImpact {
-    param([string]$Category)
-    $impact = [PSCustomObject]@{ Evaluated = $false; FirewallOff = $false; Note = $null; Blocked = @(); DomainPartial = @(); Partial = @(); Unknown = @(); Effects = @() }
+    param([string]$Category, [string]$Alias)
+    $impact = [PSCustomObject]@{ Evaluated = $false; FirewallOff = $false; Excluded = $false; Note = $null; Blocked = @(); DomainPartial = @(); Partial = @(); Unknown = @(); Effects = @() }
     # Sin perfil (identificando la red), Windows aplica el Público
     $profileName = if ($Category -eq 'Private') { 'Private' } else { 'Public' }
     $bits = @{ Domain = 1; Private = 2; Public = 4 }
@@ -3702,6 +3789,13 @@ function Get-FirewallProfileImpact {
         foreach ($fwProfile in @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop)) { $profiles["$($fwProfile.Name)"] = $fwProfile }
         if ("$($profiles[$profileName].Enabled)" -eq 'False') {
             $impact.FirewallOff = $true
+            $impact.Evaluated = $true
+            return $impact
+        }
+        # Un perfil puede no proteger algunas tarjetas ('NotConfigured' es que no lo dice)
+        $isExcluded = { param($Fw) $Alias -and $Alias -ne 'NotConfigured' -and @($Fw.DisabledInterfaceAliases | ForEach-Object { "$_" }) -contains $Alias }
+        if (& $isExcluded $profiles[$profileName]) {
+            $impact.Excluded = $true
             $impact.Evaluated = $true
             return $impact
         }
@@ -3742,11 +3836,11 @@ function Get-FirewallProfileImpact {
             param([string]$Name, $Port)
             $bit = $bits[$Name]
             $fw = $profiles[$Name]
-            if ($fw -and "$($fw.Enabled)" -eq 'False') { return 'Yes' }
+            if ($fw -and ("$($fw.Enabled)" -eq 'False' -or (& $isExcluded $fw))) { return 'Yes' }
             if ($fw -and "$($fw.AllowInboundRules)" -eq 'False') { return 'No' }
             $matching = @($rules | Where-Object {
                 $ruleProfile = [int]$_.Profile
-                ($ruleProfile -eq 0 -or ($ruleProfile -band $bit) -ne 0) -and (& $isApplied $_ $fw) -and (Test-FirewallFilterCovers -Filter $filters["$($_.InstanceID)"] -Port $Port.Port -Protocol $Port.Protocol) -and
+                ($ruleProfile -eq 0 -or ($ruleProfile -band $bit) -ne 0) -and (& $isApplied $_ $fw) -and (Test-FirewallFilterCovers -Filter $filters["$($_.InstanceID)"] -Port $Port.Port -Protocol $Port.Protocol -Rpc ([bool]$Port.Rpc)) -and
                 -not (Test-FirewallRuleIsForOther -Application $applications["$($_.InstanceID)"] -ServiceFilter $services["$($_.InstanceID)"] -Port $Port)
             })
             $blocks = @($matching | Where-Object { "$($_.Action)" -eq 'Block' })
@@ -3757,7 +3851,12 @@ function Get-FirewallProfileImpact {
             if ($open -eq 'Yes' -and $blocks.Count -gt 0) { return 'Partial' }
             return $open
         }
-        foreach ($port in $script:DcFirewallPorts) {
+        $fixedPorts = @(Get-DcFixedRpcPorts)
+        $replicationPort = 'RPC'
+        foreach ($port in $fixedPorts) { if ($port.Service -eq 'NTDS') { $replicationPort = $port.Port } }
+        foreach ($port in @($script:DcFirewallPorts) + $fixedPorts) {
+            # Con un puerto fijo para AD, los dinámicos solo sirven para lo demás (administración remota)
+            if ($port.Port -eq 'RPC' -and $replicationPort -ne 'RPC') { $port = $port.PSObject.Copy(); $port.Name = 'RPC dinámico' }
             $now = & $opening $profileName $port
             if ($now -eq 'Yes') { continue }
             $inDomain = & $opening 'Domain' $port
@@ -3773,8 +3872,9 @@ function Get-FirewallProfileImpact {
     }
     $blockedPorts = @($impact.Blocked | ForEach-Object { $_.Port })
     $impact.Effects = @(
-        if ($blockedPorts -contains '135' -or $blockedPorts -contains 'RPC') { 'los demás DCs no pueden replicar desde este' }
+        if ($blockedPorts -contains '135' -or $blockedPorts -contains $replicationPort) { 'los demás DCs no pueden replicar desde este' }
         if ($blockedPorts -contains '389' -or $blockedPorts -contains '88') { 'los equipos y los demás DCs no pueden localizarlo ni autenticarse contra él' }
+        foreach ($port in $fixedPorts) { if ($port.Service -eq 'Netlogon' -and $blockedPorts -contains $port.Port) { 'los equipos y los demás DCs no pueden abrir su canal seguro con él (Netlogon)' } }
         if ($blockedPorts -contains '445') { 'no se pueden leer SYSVOL ni NETLOGON en él (GPO y scripts de inicio)' }
         if ($blockedPorts -contains '53') { 'no atiende las consultas DNS de otros equipos' }
         if ($blockedPorts -contains '3268') { 'no responde como catálogo global' }
@@ -3787,6 +3887,7 @@ function Get-FirewallProfileImpact {
 # Texto de una línea con el efecto del perfil en el firewall, para avisos y el resumen
 function Get-FirewallImpactText {
     param($Impact, [string]$CategoryName)
+    if ($Impact.Excluded) { return "La tarjeta está excluida del firewall en el perfil ${CategoryName}: no le bloquea nada, y tampoco se le aplican las reglas de firewall del perfil Dominio (locales y de GPO)." }
     if ($Impact.FirewallOff) { return "El firewall del perfil $CategoryName está desactivado: no bloquea nada, pero las reglas de firewall del perfil Dominio (locales y de GPO) no se aplican." }
     if (-not $Impact.Evaluated) { return "No se ha podido calcular qué bloquea el firewall ($($Impact.Note))." }
     $portList = { param($Ports) Join-SpanishList @($Ports | ForEach-Object { if ($_.Port -eq 'RPC') { 'RPC dinámico' } else { "$($_.Port)/$($_.Protocol)" } }) }
@@ -3820,8 +3921,8 @@ function Show-FirewallProfileImpact {
             @{ n = 'Uso'; e = { $_.Name } }, @{ n = "Con el perfil $CategoryName"; e = { if ($Impact.Blocked -contains $_) { 'bloqueado' } else { 'en parte' } } }, @{ n = 'Con el perfil Dominio'; e = { if (@($Impact.Unknown) -contains $_) { 'no leído' } elseif (@($Impact.DomainPartial) -contains $_) { 'en parte' } else { 'permitido' } } } |
             Format-Table -AutoSize | Out-String -Width 200 | ForEach-Object { $_.TrimEnd() -split "`r?`n" } | Where-Object { $_ } |
             ForEach-Object { Write-Host "$pad  $_" }
-        Write-Host "$pad  (Predicción a partir de las reglas del firewall de Windows, locales y de GPO; no ve firewalls de terceros.)" -ForegroundColor DarkGray
     }
+    if ($Impact.Evaluated -and -not $Impact.FirewallOff -and -not $Impact.Excluded) { Write-Host "$pad  (Predicción a partir de las reglas del firewall de Windows, locales y de GPO; no ve firewalls de terceros.)" -ForegroundColor DarkGray }
 }
 
 # Aviso del arranque si la tarjeta principal no tiene el perfil Dominio o no tiene conexión. Devuelve $true si lo ha mostrado.
@@ -3847,7 +3948,7 @@ function Show-NetworkProfileStartupWarning {
     Write-Host "AVISO: la tarjeta de red '$($state.Alias)' tiene el perfil $name, no Dominio." -ForegroundColor Yellow
     Write-Host "       Con ese perfil no se aplican las reglas de firewall del perfil Dominio: pueden fallar la replicación, las GPO y la" -ForegroundColor Yellow
     Write-Host "       administración remota. Suele pasar cuando Windows arranca la red antes de poder localizar un DC, otro o él mismo." -ForegroundColor Yellow
-    $impact = Get-FirewallProfileImpact -Category $state.Category
+    $impact = Get-FirewallProfileImpact -Category $state.Category -Alias $state.Alias
     Write-Host "       $(Get-FirewallImpactText -Impact $impact -CategoryName $name)" -ForegroundColor Yellow
     $uptime = try { (Get-Date) - (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime } catch { $null }
     if ($uptime -and $uptime.TotalMinutes -lt 5) {
@@ -3921,7 +4022,7 @@ function Invoke-NetworkProfileRepair {
     Write-Host "Tarjeta '$alias': perfil $from$(if ($state.NetworkName) { " (red '$($state.NetworkName)')" })." -ForegroundColor Yellow
     $split = Get-SplitNetworkText $state
     if ($split) { Write-Host "Con el perfil Dominio: $($split.DomainCards). Si por '$alias' no entran clientes ni se llega a otros DCs, no hace falta repararla." -ForegroundColor Yellow }
-    Show-FirewallProfileImpact -Impact (Get-FirewallProfileImpact -Category $state.Category) -CategoryName $from -Indent 0
+    Show-FirewallProfileImpact -Impact (Get-FirewallProfileImpact -Category $state.Category -Alias $state.Alias) -CategoryName $from -Indent 0
     # Paso 2: reiniciar NlaSvc (y con él netprofm, que depende de él). Desde Windows Server 2022 (compilación 20348)
     # netprofm no acepta que lo paren (error 1061, comprobado en 2022 y 2025): ese paso no se puede dar y se salta.
     $serviceName = 'NlaSvc'
@@ -3945,11 +4046,13 @@ function Invoke-NetworkProfileRepair {
     $adapterNoLink = $false
     $declined = $false
     # --- Paso 1: ruta temporal (solo en memoria, no persiste al reiniciar) ---
+    $routeAdded = $false
     try {
         Write-Log ACCION "Perfil de red: ruta temporal $($script:NetworkProbePrefix) en la tarjeta '$alias' para que Windows vuelva a detectar la red."
         Remove-NetRoute -DestinationPrefix $script:NetworkProbePrefix -Confirm:$false -ErrorAction SilentlyContinue
         $nextHop = if ($state.Gateway) { $state.Gateway } else { '0.0.0.0' }
         New-NetRoute -DestinationPrefix $script:NetworkProbePrefix -InterfaceIndex $index -NextHop $nextHop -PolicyStore ActiveStore -ErrorAction Stop | Out-Null
+        $routeAdded = $true
         Start-Sleep -Seconds 2
         Remove-NetRoute -DestinationPrefix $script:NetworkProbePrefix -InterfaceIndex $index -Confirm:$false -ErrorAction Stop
         Write-Host "  1. Ruta temporal añadida y quitada. Esperando a que Windows identifique la red (hasta 60 s)" -NoNewline
@@ -3957,10 +4060,22 @@ function Invoke-NetworkProfileRepair {
         else { Write-Host "     Sigue sin el perfil Dominio." -ForegroundColor Yellow }
     }
     catch {
+        $routeText = "No se pudo $(if ($routeAdded) { 'quitar' } else { 'añadir' }) la ruta temporal: $($_.Exception.Message)"
         Write-Host ''
-        Write-Host "  1. No se pudo añadir la ruta temporal: $($_.Exception.Message)" -ForegroundColor Yellow
-        Write-Log AVISO "Perfil de red: no se pudo añadir la ruta temporal: $($_.Exception.Message)"
+        Write-Host "  1. $routeText" -ForegroundColor Yellow
+        Write-Log AVISO "Perfil de red: $routeText"
         Remove-NetRoute -DestinationPrefix $script:NetworkProbePrefix -Confirm:$false -ErrorAction SilentlyContinue
+        if ($routeAdded) {
+            # Que no exista también es un error, el de «no encontrado»; con cualquier otro no se sabe
+            $routeLeft = try { @(Get-NetRoute -DestinationPrefix $script:NetworkProbePrefix -ErrorAction Stop).Count -gt 0 } catch { if ("$($_.CategoryInfo.Category)" -eq 'ObjectNotFound') { $false } else { $null } }
+            if ($routeLeft -ne $false) {
+                $leftText = "La ruta temporal $($script:NetworkProbePrefix) $(if ($routeLeft) { 'sigue puesta' } else { 'puede seguir puesta (no se ha podido leer)' }) en la tarjeta '$alias'. No afecta a la red (es una dirección de documentación) y desaparece al reiniciar."
+                Write-Host "     $leftText Para quitarla antes: Remove-NetRoute -DestinationPrefix $($script:NetworkProbePrefix)" -ForegroundColor Yellow
+                Write-Log AVISO "Perfil de red: $leftText"
+                Add-SessionChange $leftText
+            }
+            else { Write-Host "     Al segundo intento sí se ha quitado." -ForegroundColor DarkGray }
+        }
     }
 
     # --- Paso 2: reiniciar el servicio que detecta la red (y volver a arrancar los que dependen de él) ---
@@ -4270,10 +4385,10 @@ function Get-GptVersion {
 # DC no le llega; si allí está igual, la GPO se quedó a medias al editarla o el que no replica es el PDC. Las que tampoco
 # tiene al día el PDC se buscan en OtherDcs: pudo editarse en otro DC cuyo SYSVOL no sale (FreshDc: el que la tiene al día;
 # OthersRead: los que se han leído). Si SYSVOL va por delante, el que puede ir atrasado es AD: se mira la versión que tiene en
-# AD el PDC (PdcAdVersion).
+# AD el PDC (PdcAdVersion). Conflicts: las duplicadas en AD por un conflicto de replicación (CNF), que no tienen carpeta en SYSVOL
 function Compare-GpoVersions {
     param([string]$Pdc, [string[]]$OtherDcs = @())
-    $result = [PSCustomObject]@{ Checked = $false; Total = 0; Items = @(); PdcRead = $false; OthersRead = @(); Error = $null }
+    $result = [PSCustomObject]@{ Checked = $false; Total = 0; Items = @(); Conflicts = @(); PdcRead = $false; OthersRead = @(); Error = $null }
     try {
         $domain = Get-ADDomain -ErrorAction Stop
         $dcParam = Get-LocalDcParam
@@ -4283,6 +4398,8 @@ function Compare-GpoVersions {
         $gpos = @(Get-ADObject -SearchBase "CN=Policies,CN=System,$($domain.DistinguishedName)" -LDAPFilter '(objectClass=groupPolicyContainer)' -Properties versionNumber, displayName @dcParam -ErrorAction Stop)
         # Todo dominio tiene al menos las dos predeterminadas: ninguna es que no se han podido leer (sin permisos no da error)
         if ($gpos.Count -eq 0) { throw 'AD no ha devuelto ninguna GPO: puede que falten permisos' }
+        $result.Conflicts = @($gpos | Where-Object { "$($_.Name)" -match '(\n|\\0A)CNF:' } | ForEach-Object { [PSCustomObject]@{ Id = ("$($_.Name)" -split '\n|\\0A')[0]; Name = $(if ($_.displayName) { "$($_.displayName)" } else { ("$($_.Name)" -split '\n|\\0A')[0] }) } } | Sort-Object Name)
+        $gpos = @($gpos | Where-Object { "$($_.Name)" -notmatch '(\n|\\0A)CNF:' })
         $result.Total = $gpos.Count
         $items = New-Object System.Collections.Generic.List[psobject]
         foreach ($gpo in $gpos) {
@@ -4407,7 +4524,7 @@ function Get-AdVolumeUsage {
 function Set-HealthSessionSection {
     param([Parameter(Mandatory)]$Result, [hashtable]$DcState = @{}, $RoleHolders)
     Reset-SessionSection -Key 'Salud'
-    if ($Result.Success) { Add-SessionLine -Key 'Salud' -Level OK -Text 'Sin fallos críticos.' }
+    if ($Result.Success) { Add-SessionLine -Key 'Salud' -Level OK -Text "Sin fallos críticos$(if (@($Result.Unread).Count -gt 0) { ' en lo que se ha podido leer' })." }
     foreach ($text in $Result.Errors) { Add-SessionLine -Key 'Salud' -Level FALLO -Text $text }
     foreach ($text in $Result.Warnings) { Add-SessionLine -Key 'Salud' -Level AVISO -Text $text }
     foreach ($text in $Result.Unread) { Add-SessionLine -Key 'Salud' -Level INFO -Text $text; $script:SessionSections['Salud'].Partial = $true }
@@ -4519,7 +4636,7 @@ function Test-DCHealth {
     }
     elseif ($split = Get-SplitNetworkText $netState) {
         $categoryName = Get-NetworkCategoryName $netState.Category
-        $impact = Get-FirewallProfileImpact -Category $netState.Category
+        $impact = Get-FirewallProfileImpact -Category $netState.Category -Alias $netState.Alias
         $result.Warnings.Add("La $($split.Fact) $($split.Advice)")
         Write-Host "  AVISO: la $($split.Fact)" -ForegroundColor Yellow
         Write-Host "         $($split.Advice)" -ForegroundColor Yellow
@@ -4528,7 +4645,7 @@ function Test-DCHealth {
     }
     elseif (-not $netState.IsDomain) {
         $categoryName = Get-NetworkCategoryName $netState.Category
-        $impact = Get-FirewallProfileImpact -Category $netState.Category
+        $impact = Get-FirewallProfileImpact -Category $netState.Category -Alias $netState.Alias
         $result.Success = $false
         $result.NetworkNotDomain = $true
         $result.Errors.Add("La tarjeta '$($netState.Alias)' tiene el perfil de red $categoryName, no Dominio. $(Get-FirewallImpactText -Impact $impact -CategoryName $categoryName) Repáralo con la opción 101 del menú.")
@@ -4547,8 +4664,11 @@ function Test-DCHealth {
 
     # Windows para la replicación y pausa Netlogon si la base de datos de AD ha vuelto atrás, no tiene espacio o tiene dañado el
     # vector, y lo deja anotado en Dsa Not Writable. Se mira siempre: si alguien los reactivó a mano, ni repadmin ni dcdiag dan error
+    $notWritable = $null
+    $notWritableRead = $false
     try {
         $notWritable = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Parameters' -ErrorAction Stop).'Dsa Not Writable'
+        $notWritableRead = $true
         $quarantine = @(if ($notWritable) {
             $known = $false
             if ($notWritable -band 4) { $known = $true; "la base de datos de AD de este DC volvió atrás (USN rollback): se restauró una instantánea o una imagen de disco de una forma que Windows no admite. Lo que se cambie en este DC puede no llegar nunca a los demás y, si alguien ha vuelto a activar la replicación, no da ningún error. Hay que despromoverlo a la fuerza (Uninstall-ADDSDomainController -ForceRemoval), limpiar sus metadatos en otro DC y volver a promoverlo, o restaurarlo desde una copia válida del estado del sistema. Detalles: eventos 2095 y 2103 del registro Directory Service" }
@@ -4734,7 +4854,36 @@ function Test-DCHealth {
         Write-Log FALLO $result.Errors[$result.Errors.Count - 1]
         Write-Log INFO "dcdiag, detalle de 'Connectivity': $(@($connectivityLines | ForEach-Object { $_.Trim() }) -join ' | ')"
     }
-    elseif ($connectivityLines.Count -gt 0) { Write-Log INFO "dcdiag Connectivity: $(@($connectivityLines | ForEach-Object { $_.Trim() }) -join ' | ')" }
+    # Los avisos generales sobre el DC (p. ej., «no terminó de inicializarse», recién arrancado) salen delante de todas las pruebas,
+    # también de las superadas (28/12, laboratorio 2022): se dicen una vez y no cuentan como fallo de cada una
+    $generalLines = @($connectivityLines | ForEach-Object { $_.Trim() } | Select-Object -Unique)
+    if ($generalLines.Count -gt 0 -and -not $noConnectivity) {
+        $generalText = if (($generalLines -join ' ') -match 'inicializ|initializ') { 'el servicio de directorio de este DC no ha terminado de inicializarse, y hasta entonces no atiende como DC. Es normal unos minutos después de arrancar: espera y repite. Si sigue igual, mira si le llega la replicación de otro DC' }
+                       else { 'da un aviso general sobre este DC, aparte de sus pruebas' }
+        $result.Warnings.Add("dcdiag: $generalText (detalle en el log).")
+        Write-Host "  AVISO: dcdiag: $generalText." -ForegroundColor Yellow
+        $generalLines | ForEach-Object { Write-Host "    $_" -ForegroundColor Yellow }
+        Write-Log AVISO $result.Warnings[$result.Warnings.Count - 1]
+        Write-Log INFO "dcdiag, aviso general: $($generalLines -join ' | ')"
+    }
+    # Quita de una prueba esos avisos, ya dichos. Si no queda nada, solo si dcdiag confirma que la ha superado o que no la ha hecho
+    $notRunMark = '(dcdiag no la ha hecho)'
+    $showNotRun = {
+        param($Test)
+        $notRunText = "dcdiag no ha dado resultado de la prueba '$Test' en este DC$(if ($Test -eq 'RidManager') { ' (en uno de solo lectura es normal: no reparte RID)' }): queda sin comprobar. Repite la opción 1 en unos minutos."
+        $result.Unread.Add($notRunText)
+        Write-Host "  NO COMPROBADA: $Test (dcdiag no ha dado su resultado$(if ($Test -eq 'RidManager') { '; normal en un DC de solo lectura' }))" -ForegroundColor DarkGray
+        Write-Log INFO $notRunText
+    }
+    $removeGeneral = {
+        param($Test, $Lines)
+        if ($noConnectivity -or $generalLines.Count -eq 0 -or @($Lines).Count -eq 0) { return $Lines }
+        $own = @($Lines | Where-Object { "$_".Trim() -notin $generalLines })
+        if ($own.Count -gt 0) { return $own }
+        $outcome = Get-DcdiagOutcome $Test
+        if ($outcome -eq 'NoHecha') { return $notRunMark }
+        if ($outcome -ne 'Superada') { return $Lines }
+    }
     foreach ($test in ($blockingTests + $warningTests)) {
         if ($noConnectivity -and $test -ne 'FsmoCheck') {
             Write-Host "  NO COMPROBADA: $test" -ForegroundColor DarkGray
@@ -4751,6 +4900,8 @@ function Test-DCHealth {
         $isBlocking = $test -in $blockingTests
         # Las fechas de los eventos llegan en formato americano en cualquier idioma ("Hora de creación: 12/22/2026   09:04:55")
         $testLines = @(& dcdiag /q "/test:$test" 2>&1 | Where-Object { "$_" -match '\S' } | ForEach-Object { "$_" -replace '\b(\d\d)/(\d\d)/(\d{4})(\s+\d\d:\d\d:\d\d)', '$2/$1/$3$4' })
+        $testLines = @(& $removeGeneral $test $testLines)
+        if ("$testLines" -eq $notRunMark) { & $showNotRun $test; continue }
         $logText = @($testLines | ForEach-Object { $_.Trim() }) -join ' | '
         # Sin Connectivity, dcdiag repite aquí ese fallo: solo ese se descarta
         if ($noConnectivity -and $logText -match 'Connectivity' -and $logText -notmatch 'FsmoCheck|LocatorCheck') { $testLines = @() }
@@ -4832,6 +4983,7 @@ function Test-DCHealth {
     $registered = @()
     # No se ha podido leer si hay más DCs que los que da Windows: no se afirma que este sea el único
     $linksUnread = $false
+    $listRead = $false
     try {
         # Al propio DC y, si no responde, al localizador (sin -Server falla si este DC aún no se anuncia; Get-LocalDcServer)
         $dcParam = Get-LocalDcParam
@@ -4872,7 +5024,10 @@ function Test-DCHealth {
             foreach ($server in @($registered | Where-Object { -not $_.HasAccount })) {
                 $serverLabel = if ($server.DNSHostName) { $server.DNSHostName } else { $server.Label }
                 [void]$halfCleaned.Add($serverLabel); [void]$halfCleaned.Add("$($server.Name)")
-                $result.Warnings.Add("'$serverLabel' sigue registrado como DC (NTDS Settings en el sitio '$($server.Site)'), pero no tiene cuenta de equipo: es el resto de un DC retirado a medias y no replica. Termina su limpieza de metadatos$(if (-not (Test-LegacyDc)) { ' (opción 103)' }).")
+                # Este mismo DC no es el resto de uno retirado: limpiarlo desde aquí sería peor
+                $ownFqdn = Get-LocalFqdn
+                if ("$($server.DNSHostName)" -eq $ownFqdn -or (-not $server.DNSHostName -and @("$ownFqdn".Split('.')[0], "$env:COMPUTERNAME") -contains "$($server.Name)")) { $result.Warnings.Add("Este DC está registrado (NTDS Settings en el sitio '$($server.Site)'), pero no se encuentra su cuenta de equipo en AD: sin ella no puede replicar. No limpies sus metadatos desde aquí: mira en otro DC si la cuenta existe y desde cuándo falta.") }
+                else { $result.Warnings.Add("'$serverLabel' sigue registrado como DC (NTDS Settings en el sitio '$($server.Site)'), pero no tiene cuenta de equipo: es el resto de un DC retirado a medias y no replica. Termina su limpieza de metadatos$(if (-not (Test-LegacyDc)) { ' (opción 103)' }).") }
                 Write-Host "  AVISO: $($result.Warnings[$result.Warnings.Count - 1])" -ForegroundColor Yellow
                 Write-Log AVISO $result.Warnings[$result.Warnings.Count - 1]
             }
@@ -4903,6 +5058,7 @@ function Test-DCHealth {
         foreach ($dcObject in $dcObjects) {
             if ($dcObject.NTDSSettingsObjectDN) { $ntdsToHost[$dcObject.NTDSSettingsObjectDN] = $dcObject.HostName }
         }
+        $listRead = $true
         Write-Log INFO "DCs del dominio ($($dcs.Count)): $($dcs -join ', ')"
     }
     catch {
@@ -4912,10 +5068,23 @@ function Test-DCHealth {
         Write-Log ERROR "No se pudo obtener la lista de DCs del dominio: $($_.Exception.Message)"
     }
 
+    # Si este DC no está en la lista, su replicación no se revisa: lo que se diga de los demás no vale para él. Se busca también
+    # por su nombre NetBIOS, por si su sufijo DNS no es el que consta en AD
+    $selfFqdn = try { Get-LocalFqdn } catch { $null }
+    $selfMissing = $listRead -and -not ($selfFqdn -and $dcs -contains $selfFqdn) -and @($dcObjects | Where-Object { "$($_.Name)" -eq "$env:COMPUTERNAME" }).Count -eq 0
+    if ($selfMissing) {
+        $selfShort = "$selfFqdn".Split('.')[0]
+        $selfKnown = $selfShort -and @(@($nameless) + @($unlinked) + @($registered | Where-Object { $_ -and -not $_.HasAccount }) | Where-Object { $_ -and @($selfShort, $selfShort.Substring(0, [Math]::Min(15, $selfShort.Length))) -contains "$($_.Name)" }).Count -gt 0
+        $result.Success = $false
+        $result.Errors.Add("No se ha podido revisar la replicación de este DC: no está en la lista de DCs que da Windows. $(if ($selfKnown) { 'El motivo, en el aviso anterior sobre este mismo DC.' } else { "Comprueba en Sitios y servicios que tiene su objeto de servidor, con NTDS Settings, y mira su replicación con 'repadmin /showrepl'. Si se acaba de promover, puede que solo falte que se replique." })")
+        Write-Host "  FALLO: $($result.Errors[$result.Errors.Count - 1])" -ForegroundColor Red
+        Write-Log FALLO $result.Errors[$result.Errors.Count - 1]
+    }
+
     # Con un único DC no hay replicación dentro del dominio, pero sí la de las particiones del bosque (configuración,
     # esquema y DNS del bosque) que recibe de los DCs de otros dominios
     try { . $readDomainInfo } catch { Write-Log INFO "Sigue sin poder leerse el dominio o el bosque: $($_.Exception.Message)" }
-    $singleDcForest = $dcs.Count -eq 1 -and $unlinked.Count -eq 0 -and -not $linksUnread -and $forestInfo -and @($forestInfo.Domains).Count -eq 1
+    $singleDcForest = $dcs.Count -eq 1 -and $unlinked.Count -eq 0 -and -not $linksUnread -and -not $selfMissing -and $forestInfo -and @($forestInfo.Domains).Count -eq 1
     # DCs de los que otro puede replicar (los RODC no envían cambios), con su NTDS Settings. Con -AnyDomain, también los de los demás
     # dominios, que envían la configuración y el esquema. Sin leer si hay más, uno vacío: no se sabe cuándo se promovió
     $possibleSources = {
@@ -4928,7 +5097,7 @@ function Test-DCHealth {
             [PSCustomObject]@{ HostName = $name; NtdsDn = (@($ntdsToHost.Keys | Where-Object { $ntdsToHost[$_] -eq $name }) | Select-Object -First 1) }
         }
     }
-    if ($dcs.Count -eq 1 -and $unlinked.Count -eq 0 -and -not $linksUnread) {
+    if ($dcs.Count -eq 1 -and $unlinked.Count -eq 0 -and -not $linksUnread -and -not $selfMissing) {
         $namedText = if ($nameless.Count -gt 0) { ' con nombre DNS' } else { '' }
         $result.Warnings.Add("El dominio tiene un único DC$namedText ($($dcs[0])): no hay redundancia.")
         Write-Host "  AVISO: solo hay un DC$namedText en el dominio: no hay redundancia." -ForegroundColor Yellow
@@ -4937,7 +5106,7 @@ function Test-DCHealth {
     # Con un solo DC de escritura, los demás son RODC: replican desde él, pero no hacia él
     $writableDcs = @($dcs | Where-Object { $rodcs -notcontains $_ })
     # Otro de escritura sin nombre DNS ya tiene su aviso: no se afirma que este sea el único
-    $onlyWritable = $writableDcs.Count -eq 1 -and $unlinked.Count -eq 0 -and -not $linksUnread -and @($nameless | Where-Object { $_ -and -not $_.IsReadOnly }).Count -eq 0
+    $onlyWritable = $writableDcs.Count -eq 1 -and $unlinked.Count -eq 0 -and -not $linksUnread -and -not $selfMissing -and @($nameless | Where-Object { $_ -and -not $_.IsReadOnly }).Count -eq 0
     if ($dcs.Count -gt 1 -and $onlyWritable) {
         $result.Warnings.Add("El dominio tiene un único DC de escritura ($($writableDcs[0])); $(if ($dcs.Count -eq 2) { 'el otro es' } else { 'los demás son' }) de solo lectura (RODC). Si se pierde, no queda ninguno que admita cambios.")
         Write-Host "  AVISO: $($result.Warnings[$result.Warnings.Count - 1])" -ForegroundColor Yellow
@@ -4978,7 +5147,10 @@ function Test-DCHealth {
         $replRows = New-Object System.Collections.Generic.List[object]
         # Última replicación correcta desde cada DC origen, vista por los DCs de este dominio (FQDN -> fecha)
         $lastSuccessBySource = @{}
-        $replFailures = 0
+        # Vida útil de los objetos eliminados: se lee una vez, y solo si hace falta
+        $tombstoneRead = $false
+        $tombstoneDays = $null
+        $replFailures = [int]$selfMissing
         $replWarnings = 0
         $partnerCount = 0
         # Orígenes de otros dominios que no responden: se valoran como los DCs de este dominio que no responden
@@ -5001,6 +5173,38 @@ function Test-DCHealth {
         foreach ($name in $noAdws) { $unreadDestinations.Add($name) }
         $retiredSources = 0
         foreach ($dc in ($dcs | Where-Object { $dcState[$_] -eq 'Up' })) {
+            # Con la replicación deshabilitada en un DC no consta ningún error (8457 o 8456) hasta el siguiente intento: se mira el
+            # atributo options de su NTDS Settings, leído en él mismo (2: entrante; 4: saliente). Un RODC no replica hacia otros
+            if (-not $singleDcForest) {
+                $ownNtds = @($ntdsToHost.Keys | Where-Object { $ntdsToHost[$_] -eq $dc }) | Select-Object -First 1
+                try {
+                    if (-not $ownNtds) { throw 'no se ha encontrado su NTDS Settings' }
+                    $dsaOptions = [int](Get-ADObject -Identity $ownNtds -Properties options -Server $dc -ErrorAction Stop).options
+                    $noInbound = [bool]($dsaOptions -band 2)
+                    $noOutbound = [bool]($dsaOptions -band 4) -and $rodcs -notcontains $dc
+                    if ($noInbound -or $noOutbound) {
+                        $sideText = if ($noInbound -and $noOutbound) { 'la replicación entrante y la saliente: ni recibe los cambios de los demás DCs ni les envía los suyos' }
+                                    elseif ($noInbound) { 'la replicación entrante: no recibe los cambios de los demás DCs' }
+                                    else { 'la replicación saliente: los demás DCs no reciben sus cambios' }
+                        $enableText = "repadmin /options $dc$(if ($noInbound) { ' -DISABLE_INBOUND_REPL' })$(if ($noOutbound) { ' -DISABLE_OUTBOUND_REPL' })"
+                        # Windows también la deshabilita al detectar que la base de datos volvió atrás: activarla entonces es peligroso
+                        $enableAdvice = if ($dc -eq $selfFqdn -and $notWritable) { 'No la actives: Windows la paró por lo que se dice arriba (Dsa Not Writable).' }
+                                        elseif ($dc -eq $selfFqdn -and $notWritableRead) { "Si no se ha deshabilitado a propósito, se activa con: $enableText" }
+                                        else { "Antes de activarla, mira en ese DC si existe el valor 'Dsa Not Writable' en HKLM\SYSTEM\CurrentControlSet\Services\NTDS\Parameters: si existe, la paró Windows para proteger el dominio y no hay que activarla. Si no existe y no se ha deshabilitado a propósito, se activa con: $enableText" }
+                        $replFailures++
+                        $result.Success = $false
+                        $result.Errors.Add("'$dc' tiene deshabilitada $sideText. $enableAdvice")
+                        Write-Host "  FALLO: '$dc' tiene deshabilitada $sideText." -ForegroundColor Red
+                        Write-Host "         $enableAdvice" -ForegroundColor Red
+                        Write-Log FALLO $result.Errors[$result.Errors.Count - 1]
+                    }
+                }
+                catch {
+                    $result.Unread.Add("No se pudo leer si '$dc' tiene la replicación deshabilitada: $($_.Exception.Message)")
+                    Write-Host "  INFO: no se pudo leer si '$dc' tiene la replicación deshabilitada: $($_.Exception.Message)" -ForegroundColor DarkGray
+                    Write-Log INFO $result.Unread[$result.Unread.Count - 1]
+                }
+            }
             try {
                 $metadata = @(Get-InboundReplication -ComputerName $dc)
                 # Orígenes ya retirados (su NTDS Settings está eliminado): AD los quita más adelante y no dicen nada de la salud
@@ -5101,7 +5305,8 @@ function Test-DCHealth {
                         $oldResult = $p.LastReplicationResult
                         $p = $retried
                         if ($p.LastReplicationResult -eq 0) {
-                            $oldText = if ($oldResult -in $transientErrors) { 'mientras replicaba el esquema' } else { 'cuando el origen no respondía' }
+                            # Con 8524, 1908 y 1355 lo que falló fue encontrar el origen: que no respondiera es lo habitual, no un dato
+                            $oldText = if ($oldResult -in $transientErrors) { 'mientras replicaba el esquema' } elseif ($oldResult -in 8524, 1908, 1355) { 'porque no se encontró el origen, probablemente apagado o arrancando' } else { 'cuando el origen no respondía' }
                             Write-Host "  OK: $partnerName -> $($dc.Split('.')[0]) ($($p.Partition)): el último intento había fallado (código $oldResult) $oldText; replicado de nuevo correctamente." -ForegroundColor Green
                             Write-Log OK "Replicación $partnerName -> $dc ($($p.Partition)) correcta al reintentarla (el último intento había fallado con el código $oldResult)."
                         }
@@ -5137,11 +5342,29 @@ function Test-DCHealth {
                 elseif ($p.LastReplicationResult -ne 0 -or $p.ConsecutiveReplicationFailures -gt 0) {
                     $replFailures++
                     $result.Success = $false
-                    $result.Errors.Add("Replicación fallida $partnerName -> $($dc.Split('.')[0]) ($($p.Partition)): código $($p.LastReplicationResult), $($p.ConsecutiveReplicationFailures) fallos consecutivos, último éxito: $(Format-ReplicationDate $p.LastReplicationSuccess).")
+                    $rejectText = switch ([int64]$p.LastReplicationResult) {
+                        8456 { ' El origen rechaza las peticiones: suele ser porque tiene deshabilitada la replicación saliente (repadmin /options).' }
+                        8457 { ' El destino las rechaza: suele ser porque tiene deshabilitada la replicación entrante (repadmin /options).' }
+                    }
+                    $result.Errors.Add("Replicación fallida $partnerName -> $($dc.Split('.')[0]) ($($p.Partition)): código $($p.LastReplicationResult), $($p.ConsecutiveReplicationFailures) fallos consecutivos, último éxito: $(Format-ReplicationDate $p.LastReplicationSuccess).$rejectText")
                     Write-Log FALLO $result.Errors[$result.Errors.Count - 1]
                     if ($p.LastReplicationResult -in $connectionErrors) {
                         $connectionFailures.Add([PSCustomObject]@{ Index = $result.Errors.Count - 1; Source = $partnerHost; Code = $p.LastReplicationResult })
                     }
+                }
+                # Sin ningún error, pero sin replicar desde hace días: el mismo límite que con un DC que no responde
+                elseif ($p.LastReplicationSuccess -and $p.LastReplicationSuccess.Year -gt 1601 -and $p.LastReplicationSuccess -lt (Get-Date).AddDays(-$offlineWarnDays)) {
+                    if (-not $tombstoneRead) { $tombstoneDays = Get-TombstoneLifetime; $tombstoneRead = $true }
+                    $staleAge = (Get-Date) - $p.LastReplicationSuccess
+                    $replFailures++
+                    $result.Success = $false
+                    $staleText = "Sin replicación correcta desde hace $(Format-Age $staleAge): $partnerName -> $($dc.Split('.')[0]) ($($p.Partition)), último éxito: $(Format-ReplicationDate $p.LastReplicationSuccess). El último intento no dio error."
+                    $staleAdvice = if ($tombstoneDays -and $staleAge.TotalDays -ge $tombstoneDays) { "Es más que la vida útil de los objetos eliminados ($tombstoneDays días). Comprueba antes la hora y la fecha de los dos DCs: un salto del reloj da lo mismo. Si son correctas, no fuerces la replicación: el DC que ha estado aislado puede reintroducir objetos ya eliminados." }
+                                   else { "Comprueba antes la hora y la fecha de los dos DCs: un salto del reloj da lo mismo. Si son correctas, mira si la conexión entre los dos tiene un horario cerrado en Sitios y servicios, y el detalle con: repadmin /showrepl $dc$(if (-not $tombstoneDays) { '. No fuerces la replicación sin saber la vida útil de los objetos eliminados, que no se ha podido leer (suele ser de 180 días)' })." }
+                    $result.Errors.Add("$staleText $staleAdvice")
+                    Write-Host "  FALLO: $staleText" -ForegroundColor Red
+                    Write-Host "         $staleAdvice" -ForegroundColor Red
+                    Write-Log FALLO $result.Errors[$result.Errors.Count - 1]
                 }
                 elseif ($null -eq $p.LastReplicationSuccess -or $p.LastReplicationSuccess -lt $staleThreshold) {
                     $replWarnings++
@@ -5159,7 +5382,7 @@ function Test-DCHealth {
         $downSources = @($unreachable) + @($externalDown)
         if ($downSources.Count -gt 0) {
             # Sin leer: no se puede decir si ha superado el límite, así que no se afirma
-            $tombstoneDays = Get-TombstoneLifetime
+            if (-not $tombstoneRead) { $tombstoneDays = Get-TombstoneLifetime; $tombstoneRead = $true }
             $tombstoneText = if ($tombstoneDays) { "$tombstoneDays días" } else { 'la vida útil de los objetos eliminados (no se ha podido leer; suele ser de 180 días)' }
             $vectorDates = $null
             # Sin ningún otro DC que responda, el que lleva aislado puede ser este
@@ -5370,7 +5593,9 @@ function Test-DCHealth {
             }
             elseif (-not $singleDcForest) {
                 $cutoffLines = @(& dcdiag /q /test:CutoffServers 2>&1 | Where-Object { "$_" -match '\S' })
-                if ($cutoffLines.Count -eq 0) { Write-Host "  OK: CutoffServers" -ForegroundColor Green; Write-Log OK "dcdiag: prueba 'CutoffServers' superada." }
+                $cutoffLines = @(& $removeGeneral 'CutoffServers' $cutoffLines)
+                if ("$cutoffLines" -eq $notRunMark) { & $showNotRun 'CutoffServers' }
+                elseif ($cutoffLines.Count -eq 0) { Write-Host "  OK: CutoffServers" -ForegroundColor Green; Write-Log OK "dcdiag: prueba 'CutoffServers' superada." }
                 else {
                     $cutoffFailed = Test-DcdiagFailedLine $cutoffLines
                     $result.Warnings.Add("dcdiag: la prueba 'CutoffServers' $(if ($cutoffFailed) { 'ha fallado' } else { 'da avisos' }): puede haber DCs a los que no llegan los cambios (detalle en el log).")
@@ -5523,8 +5748,9 @@ function Test-DCHealth {
         elseif ($sourceText -match 'Local CMOS Clock|Free-running System Clock') { ' Este DC mantiene la hora por su cuenta hasta que vuelva.' }
         elseif ($sourceText -match 'VM IC Time') { " La fuente de este DC es el host de Hyper-V ('$sourceText')." }
         elseif ($null -ne ($downNtp = Get-NtpOffset -Computer $sourceNow).Offset) { " Este DC toma ahora la hora de '$sourceNow'$(if ($sourceNow -eq $pdc) { ', que sí la da por NTP' }) (desfase: $($downNtp.Text)$(Get-DownOffsetText $downNtp.Offset))." }
-        elseif ($sourceNow -eq $pdc) { ' Este DC mantiene la hora por su cuenta hasta que vuelva.' }
-        else { " La fuente de este DC es '$sourceNow', que tampoco da la hora: la mantiene por su cuenta." }
+        elseif ("$($downNtp.Reason)" -notlike 'no contesta por NTP*') { " La fuente de este DC es '$sourceNow', y no se ha podido comprobar si da la hora por NTP ($($downNtp.Reason))." }
+        elseif ($sourceNow -eq $pdc) { ' Tampoco da la hora por NTP: mientras no vuelva, se deduce que este DC mantiene la hora por su cuenta.' }
+        else { " La fuente de este DC es '$sourceNow', que tampoco da la hora: se deduce que la mantiene por su cuenta." }
         # Si el PDC sí da la hora, el desfase con él es el que se acaba de medir
         $pdcOffset = if ($downNtp -and $sourceNow -eq $pdc) { $downNtp.Offset }
         $pdcTimeText = if ($null -eq $pdcOffset) { "no se mide el desfase horario: el emulador PDC ($pdc) no responde.$holdText" } else { "el emulador PDC ($pdc) no responde como DC.$holdText" }
@@ -5735,6 +5961,14 @@ function Test-DCHealth {
     # Una replicación parada puede no dar ningún error: la versión de cada GPO en AD, contra la de su GPT.INI en este DC
     $gpoOthers = @($dcs | Where-Object { $_ -ne $localFqdn -and $_ -ne $pdc })
     $gpoCheck = Compare-GpoVersions -Pdc $(if (-not $pdcDown) { $pdc }) -OtherDcs @($gpoOthers | Where-Object { $dcState[$_] -ne 'Down' })
+    $gpoConflicts = @($gpoCheck.Conflicts | Where-Object { $_ })
+    if ($gpoConflicts.Count -gt 0) {
+        $oneConflict = $gpoConflicts.Count -eq 1
+        $conflictText = "$(if ($oneConflict) { 'Hay una GPO duplicada en AD' } else { "Hay $($gpoConflicts.Count) GPO duplicadas en AD" }) por un conflicto de replicación (CNF en el nombre): $(Join-SpanishList @($gpoConflicts | ForEach-Object { "$($_.Name) ($($_.Id))" }) -Max 8). No $(if ($oneConflict) { 'la borres' } else { 'las borres' }) sin comparar antes en ADSI Edit (CN=Policies,CN=System) $(if ($oneConflict) { 'el duplicado y el original' } else { 'cada duplicado y su original' }): cuál tiene la versión más alta (versionNumber) y las extensiones (gPCMachineExtensionNames y gPCUserExtensionNames). Haz antes una copia de seguridad del original en la consola de directivas de grupo."
+        $result.Warnings.Add($conflictText)
+        Write-Host "  AVISO: $conflictText" -ForegroundColor Yellow
+        Write-Log AVISO $conflictText
+    }
     if (-not $gpoCheck.Checked) {
         $result.Warnings.Add("No se pudo comparar la versión de las GPO entre AD y SYSVOL: $($gpoCheck.Error)")
         Write-Host "  AVISO: no se pudo comparar la versión de las GPO entre AD y SYSVOL: $($gpoCheck.Error)" -ForegroundColor Yellow
@@ -5834,7 +6068,8 @@ function Test-DCHealth {
         $oldDcs = @($dcObjects | Where-Object { "$($_.OperatingSystemVersion)" -match '\((\d+)\)' -and [int]$Matches[1] -lt 6001 } | ForEach-Object { $_.HostName })
         # Aquí siempre AVISO, también con DCs 2019, que no admiten FRS (FALLO en las opciones 10 y 102): no impide crear la cuenta de la
         # opción 2, y si SYSVOL no funciona en este DC ya lo han dicho SysvolReady y los eventos
-        $frsAdvice = Get-FrsMigrationAdvice -ModernDcs $modernDcs -DocumentedDcs $documentedDcs -OldDcs $oldDcs -UnreadDcs $unreadDcs -DomainLevel $(if ($domainInfo) { [int]$domainInfo.DomainMode } else { -1 })
+        $migratingDcs = @($dcObjects | Where-Object { -not $_.IsReadOnly -and "$($_.OperatingSystemVersion)" -match '\((\d+)\)' -and [int]$Matches[1] -ge 6001 -and [int]$Matches[1] -lt 17763 } | ForEach-Object { $_.HostName })
+        $frsAdvice = Get-FrsMigrationAdvice -ModernDcs $modernDcs -DocumentedDcs $documentedDcs -OldDcs $oldDcs -UnreadDcs $unreadDcs -MigratingDcs $migratingDcs -DomainLevel $(if ($domainInfo) { [int]$domainInfo.DomainMode } else { -1 })
         $result.Warnings.Add("$($frsAdvice.Text) En un dominio con FRS no se pueden promover DCs con Windows Server 2019 o posterior.")
         Write-Host "  AVISO: $($result.Warnings[$result.Warnings.Count - 1])" -ForegroundColor Yellow
         Write-Log AVISO $result.Warnings[$result.Warnings.Count - 1]
@@ -5917,8 +6152,9 @@ function Test-DCHealth {
     Write-Host ""
     Write-Host "=== Resumen de validaciones ===" -ForegroundColor Cyan
     if ($result.Success) {
-        Write-Host "Resultado: OK - sin fallos críticos." -ForegroundColor Green
-        Write-Log OK "Validaciones de salud finalizadas: sin fallos críticos."
+        $readText = if ($result.Unread.Count -gt 0) { ' en lo que se ha podido leer' } else { '' }
+        Write-Host "Resultado: OK - sin fallos críticos$readText." -ForegroundColor Green
+        Write-Log OK "Validaciones de salud finalizadas: sin fallos críticos$readText."
     }
     else {
         Write-Host "Resultado: FALLOS CRÍTICOS ENCONTRADOS" -ForegroundColor Red
@@ -5929,6 +6165,11 @@ function Test-DCHealth {
         Write-Host "Avisos (no bloqueantes):" -ForegroundColor Yellow
         $result.Warnings | ForEach-Object { Write-Host " - $_" -ForegroundColor Yellow }
         Write-Log AVISO "Validaciones de salud finalizadas con $($result.Warnings.Count) aviso(s) no bloqueante(s)."
+    }
+    if ($result.Unread.Count -gt 0) {
+        Write-Host "No leído:" -ForegroundColor DarkGray
+        $result.Unread | ForEach-Object { Write-Host " - $_" -ForegroundColor DarkGray }
+        Write-Log INFO "Validaciones de salud finalizadas con $($result.Unread.Count) dato(s) sin leer."
     }
     Write-Host ""
 
@@ -5954,10 +6195,12 @@ function Enable-ADRecycleBinTask {
         return
     }
 
-    if ([int]$forest.ForestMode -lt 4) {
-        Write-Host "ERROR: el nivel funcional del bosque ($(Get-FunctionalLevelName ([int]$forest.ForestMode))) no soporta la Papelera de Reciclaje." -ForegroundColor Red
+    $forestLevel = Get-ForestFunctionalLevel -Forest $forest
+    if ($null -eq $forestLevel) { Write-Status INFO 'no se ha podido leer el nivel funcional del bosque: la Papelera de Reciclaje necesita Windows Server 2008 R2 o superior.' -Indent 0 -Unread }
+    elseif ($forestLevel -lt 4) {
+        Write-Host "ERROR: el nivel funcional del bosque ($(Get-FunctionalLevelName $forestLevel)) no soporta la Papelera de Reciclaje." -ForegroundColor Red
         Write-Host "Se requiere Windows Server 2008 R2 o superior." -ForegroundColor Red
-        Write-Log ERROR "El nivel funcional del bosque ($(Get-FunctionalLevelName ([int]$forest.ForestMode))) no soporta la Papelera de Reciclaje."
+        Write-Log ERROR "El nivel funcional del bosque ($(Get-FunctionalLevelName $forestLevel)) no soporta la Papelera de Reciclaje."
         return
     }
 
@@ -5976,8 +6219,21 @@ function Enable-ADRecycleBinTask {
         Write-Status INFO "el maestro de nombres de dominio ($namingMaster) no responde por ADWS (9389): se consulta por LDAP (389)." -Indent 0
     }
     if ($namingState -eq 'Down') {
-        Write-Status AVISO "el maestro de nombres de dominio ($namingMaster) no responde ($(Get-DownPortsText $namingMaster)): $(Get-DCDownReason -ComputerName $namingMaster). La Papelera de Reciclaje solo se puede consultar y habilitar en él."
-        Write-Status INFO "$(Get-DownDcAdvice 'Arráncalo y repite esta opción o, si no va a volver, toma el rol de maestro de nombres en otro DC.' -ComputerName $namingMaster) La opción 8 muestra el estado de la Papelera según este DC." -Indent 4
+        $downText = "el maestro de nombres de dominio ($namingMaster) no responde ($(Get-DownPortsText $namingMaster)): $(Get-DCDownReason -ComputerName $namingMaster)."
+        # Para saber que está habilitada basta con que lo diga este DC o el maestro de esquema: no hace falta tomar ningún rol
+        $localFqdn = Get-LocalFqdn
+        $localError = ''
+        $localState = try { Get-RecycleBinState -Server $localFqdn } catch { $localError = "$($_.Exception.Message)".Trim().TrimEnd('.'); $null }
+        $enabledOn = if ($localState.Enabled) { "según este DC, $localFqdn$(if (-not $localState.Active) { ', donde la activación aún se está completando' })" }
+                     elseif (Test-RecycleBinActiveOnSchemaMaster -Forest $forest) { "según el maestro de esquema, $($forest.SchemaMaster)" }
+        if ($enabledOn) {
+            Write-Status OK "la Papelera de Reciclaje ya está habilitada en el bosque $($forest.Name) ($enabledOn)."
+            Write-Status INFO "$($downText.Substring(0, 1).ToUpper())$($downText.Substring(1)) Para esto no hace falta: la Papelera es de todo el bosque." -Indent 4
+            Add-SessionLine -Key 'Papelera' -Level OK -Text "Habilitada en el bosque $($forest.Name) ($enabledOn; el maestro de nombres, $namingMaster, no responde)."
+            return
+        }
+        Write-Status AVISO "$downText No se sabe si la Papelera de Reciclaje está habilitada: $(if ($localError) { "en este DC no se ha podido leer ($localError)" } else { 'en este DC no consta, pero puede no haberle llegado el cambio' }). Solo se puede confirmar y habilitar en el maestro de nombres."
+        Write-Status INFO (Get-DownDcAdvice 'Arráncalo y repite esta opción o, si no va a volver, toma el rol de maestro de nombres en otro DC.' -ComputerName $namingMaster) -Indent 4
         return
     }
     try {
@@ -6156,6 +6412,20 @@ function Test-RecycleBinActiveOnSchemaMaster {
     catch { Write-Log INFO "No se pudo leer la Papelera en el maestro de esquema ($schemaMaster): $($_.Exception.Message)"; return $null }
 }
 
+# Nivel funcional del bosque, como número. Un módulo de AD anterior al nivel devuelve uno negativo («desconocido»): entonces se lee
+# el valor del directorio. $null si no se ha podido leer.
+function Get-ForestFunctionalLevel {
+    param([Parameter(Mandatory)]$Forest)
+    if ($null -ne $Forest.ForestMode -and [int]$Forest.ForestMode -ge 0) { return [int]$Forest.ForestMode }
+    try {
+        $configNC = (Get-ADRootDSE -ErrorAction Stop).configurationNamingContext
+        $level = (Get-ADObject -Identity "CN=Partitions,$configNC" -Properties 'msDS-Behavior-Version' -ErrorAction Stop).'msDS-Behavior-Version'
+        if ($null -ne $level) { return [int]$level }
+    }
+    catch { Write-Log INFO "No se pudo leer el nivel funcional del bosque: $($_.Exception.Message)" }
+    return $null
+}
+
 # Explica qué falta cuando ya está activa en el maestro de esquema y cómo forzarlo.
 function Show-RecycleBinPendingHint {
     param([Parameter(Mandatory)]$Forest)
@@ -6323,12 +6593,13 @@ function Register-ShadowCopyTask {
 # Lo que ha anotado Windows (origen volsnap, registro del sistema) sobre las copias de un disco desde una fecha: si las perdió, si no
 # pudo hacer la nueva o si se queda sin espacio. Found: hay algo anotado. LostAll: cuándo se perdieron todas. Text: la frase para la
 # pantalla, también si no consta nada o no se ha podido leer. Kind: Todas (se perdieron todas), NoHecha, Riesgo y Antigua (borró la
-# más antigua para dejar sitio: es lo normal, y solo explica que no quede ninguna).
+# más antigua para dejar sitio: es lo normal, y solo explica que no quede ninguna). LostText: la frase de esa pérdida. LogText: por
+# qué el registro no cubre todo el plazo (vacío si lo cubre; solo se mira si no hay nada anotado).
 function Get-ShadowCopyLoss {
     param([Parameter(Mandatory)][string]$Label, [string]$VolumeId, [Parameter(Mandatory)][datetime]$Since, [switch]$NoCopies, [switch]$Core)
     $limit = if ($Core) { 'amplía ese límite' } else { 'amplía ese límite (Propiedades del disco > Instantáneas > Configuración)' }
     $causes = @{
-        14 = 'Todas', 'se perdieron todas las copias por un error de lectura o escritura en el disco: revisa su estado'
+        14 = 'Todas', 'se perdieron todas las copias por un error de lectura o escritura en {0}: revisa su estado'
         15 = 'Todas', 'se perdieron todas las copias porque a Windows le faltó memoria (montón paginado)'
         16 = 'Todas', 'se perdieron todas las copias porque se desmontó a la fuerza el disco que las guarda'
         20 = 'Todas', 'se perdieron todas las copias porque Windows no pudo calcular el espacio disponible'
@@ -6342,15 +6613,15 @@ function Get-ShadowCopyLoss {
         59 = 'Todas', 'se perdieron todas las copias porque el disco que las guarda no estuvo listo a tiempo en un arranque anterior'
         60 = 'Todas', 'se perdieron todas las copias porque el disco que las guarda está sin conexión'
         96 = 'Todas', 'se perdieron todas las copias por un error al desactivar BypassIO en el disco'
-        23 = 'NoHecha', 'no se pudo hacer la copia porque no había espacio en el disco'
+        23 = 'NoHecha', 'no se pudo hacer la copia porque no había espacio en {0}'
         28 = 'NoHecha', 'no se pudo hacer la copia porque Windows no pudo crear el espacio reservado'
-        24 = 'Riesgo', 'queda tan poco espacio en el disco que Windows puede borrar todas las copias'
+        24 = 'Riesgo', 'Windows avisó de que puede borrar todas las copias por el poco espacio que queda en {0}'
         38 = 'Riesgo', "las copias están tan cerca del límite de espacio definido que pueden perderse todas: $limit"
         33 = 'Antigua', "Windows borró la copia más antigua por el límite de espacio definido: $limit"
         58 = 'Antigua', 'Windows borró la copia más antigua porque había llegado al número máximo'
         95 = 'Antigua', 'Windows borró la copia más antigua para dejar sitio'
     }
-    $out = [PSCustomObject]@{ Found = $false; LostAll = $null; Error = ''; Text = '' }
+    $out = [PSCustomObject]@{ Found = $false; LostAll = $null; LostText = ''; LogText = ''; LogStart = $null; Error = ''; Text = '' }
     $names = @($Label, $VolumeId | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') })
     try {
         $noted = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'volsnap'; StartTime = $Since } -ErrorAction Stop | Where-Object {
@@ -6366,17 +6637,29 @@ function Get-ShadowCopyLoss {
         $noted = @()
     }
     $kindOf = { param($Entry) $causes[[int]$Entry.Id -band 0xFFFF][0] }
-    $out.LostAll = @($noted | Where-Object { (& $kindOf $_) -eq 'Todas' } | Select-Object -First 1).TimeCreated
+    # Las copias pueden guardarse en otro disco: el que se queda sin espacio es ese, y lo dice el propio evento
+    $textOf = {
+        param($Entry)
+        $storage = if (@($Entry.Properties).Count -gt 2) { "$($Entry.Properties[2].Value)".TrimEnd('\') }
+        $where = if ($storage -and $names -notcontains $storage) { "$storage, el disco que las guarda" } else { 'el disco' }
+        "el $($Entry.TimeCreated.ToString('dd/MM/yyyy HH:mm')) $($causes[[int]$Entry.Id -band 0xFFFF][1].Replace('{0}', $where)) (volsnap, evento $([int]$Entry.Id -band 0xFFFF))"
+    }
+    $lost = $noted | Where-Object { (& $kindOf $_) -eq 'Todas' } | Select-Object -First 1
+    if ($lost) { $out.LostAll = $lost.TimeCreated; $out.LostText = "Según el registro del sistema, $(& $textOf $lost)." }
     $main = @($noted | Where-Object { (& $kindOf $_) -in 'Todas', 'NoHecha' }) + @($noted | Where-Object { (& $kindOf $_) -eq 'Riesgo' }) + @(if ($NoCopies) { $noted | Where-Object { (& $kindOf $_) -eq 'Antigua' } }) | Select-Object -First 1
     if ($main) {
         $out.Found = $true
-        $out.Text = "Según el registro del sistema, el $($main.TimeCreated.ToString('dd/MM/yyyy HH:mm')) $($causes[[int]$main.Id -band 0xFFFF][1]) (volsnap, evento $([int]$main.Id -band 0xFFFF))."
+        # Un fallo posterior no tapa que antes se perdieron todas
+        $out.Text = "Según el registro del sistema, $(& $textOf $main)$(if ($lost -and $main -ne $lost) { "; antes, $(& $textOf $lost)" })."
         return $out
     }
     # Que no conste solo vale si el registro llega hasta esa fecha
     $oldest = try { (Get-WinEvent -LogName System -Oldest -MaxEvents 1 -ErrorAction Stop).TimeCreated } catch { $null }
-    $out.Text = if (-not $oldest) { 'No se ha podido leer desde cuándo hay registro del sistema: no se sabe si las ha borrado Windows por falta de espacio.' }
-        elseif ($oldest -gt $Since) { "El registro del sistema solo llega hasta el $($oldest.ToString('dd/MM/yyyy HH:mm')): no se sabe si las ha borrado Windows por falta de espacio." }
+    $out.LogStart = $oldest
+    $out.LogText = if (-not $oldest) { 'no se ha podido leer desde cuándo hay registro del sistema' }
+        elseif ($oldest -gt $Since) { "el registro del sistema solo empieza el $($oldest.ToString('dd/MM/yyyy HH:mm'))" }
+        else { '' }
+    $out.Text = if ($out.LogText) { "$($out.LogText.Substring(0, 1).ToUpper())$($out.LogText.Substring(1)): no se sabe si las ha borrado Windows por falta de espacio." }
         else { 'En el registro del sistema no consta que Windows las haya borrado por falta de espacio: puede no haberse hecho, o haberla borrado alguien u otro programa.' }
     return $out
 }
@@ -6440,32 +6723,50 @@ function Enable-VolumeShadowCopyTask {
             }
             catch { $readError = "$($_.Exception.Message)".Trim().TrimEnd('.') }
             # Lo que diga Windows de esas copias, desde la última vez que se lanzó la tarea (sin ese dato, los últimos 7 días)
-            $lossOf = { param($From, [switch]$NoCopies) Get-ShadowCopyLoss -Label $label -VolumeId $volume.Id -Since $(if ($From) { ([datetime]$From).AddMinutes(-1) } else { (Get-Date).AddDays(-7) }) -NoCopies:$NoCopies -Core:$core }
+            $lossOf = {
+                param($From, [switch]$NoCopies)
+                $read = Get-ShadowCopyLoss -Label $label -VolumeId $volume.Id -Since $(if ($From) { ([datetime]$From).AddMinutes(-1) } else { (Get-Date).AddDays(-7) }) -NoCopies:$NoCopies -Core:$core
+                if ($read.Error) { $logUnread.Any = $true }
+                $read
+            }
             $nextText = if ($next) { "; próxima, $(([datetime]$next).ToString($dateFormat))" } else { '' }
             $copiesText = if ($state.Problems.ContainsKey('Copias')) { 'no se han podido leer sus copias' }
-                elseif ($volume.Copies.Count -eq 0) { 'todavía sin ninguna copia' }
+                elseif ($volume.Copies.Count -eq 0) { 'sin ninguna copia' }
                 else { "$(if ($volume.Copies.Count -eq 1) { '1 copia' } else { "$($volume.Copies.Count) copias" }), la última del $(([datetime]$volume.LastCopy).ToString($dateFormat))" }
-            if ($failed) { Write-Status AVISO "$label tiene las instantáneas habilitadas, pero la última vez que se lanzó su tarea ($(([datetime]$failed.LastRunTime).ToString($dateFormat))) terminó con error ($($failed.LastTaskResult)): $copiesText$nextText.$(if ($volume.LastCopy -and [datetime]$volume.LastCopy -gt [datetime]$failed.LastRunTime) { ' Esa copia es posterior al error.' })$(if ($failed.LastRunTime) { $loss = & $lossOf $failed.LastRunTime; if ($loss.Found) { " $($loss.Text)" } }) $eventsText." -Indent 5; & $showEvents 5 }
+            $firstCopy = @($volume.Copies | ForEach-Object { $_.InstallDate } | Where-Object { $_ } | Sort-Object | Select-Object -First 1)[0]
+            # En los últimos 7 días se perdieron todas: no queda ninguna de antes. Los eventos no dicen de quién eran las copias
+            $lostAllOf = { param($Loss) $Loss.LostAll -and (-not $firstCopy -or [datetime]$firstCopy -gt $Loss.LostAll) }
+            $lostNote = 'Pueden ser las de un programa de copias de seguridad, que usa el mismo espacio.'
+            $lossText = { param($Loss) "$($Loss.Text)$(if ($Loss.LostAll) { " $lostNote" })" }
+            # Con el registro sin leer (Error), se dice y la sección queda incompleta
+            $lostBefore = {
+                $recent = & $lossOf $null
+                if (& $lostAllOf $recent) { " $($recent.LostText) $lostNote" } elseif ($recent.Error -or ($recent.Found -and $volume.Copies.Count -eq 0)) { " $($recent.Text)" }
+            }
+            $logUnread = @{ Any = $false }
+            if ($failed) { Write-Status AVISO "$label tiene las instantáneas habilitadas, pero la última vez que se lanzó su tarea ($(([datetime]$failed.LastRunTime).ToString($dateFormat))) terminó con error ($($failed.LastTaskResult)): $copiesText$nextText.$(if ($volume.LastCopy -and [datetime]$volume.LastCopy -gt [datetime]$failed.LastRunTime) { ' Esa copia es posterior al error.' })$($loss = if ($failed.LastRunTime) { & $lossOf $failed.LastRunTime }; if ($loss.Found) { " $(& $lossText $loss)" })$(if (-not $loss.LostAll) { $recent = & $lossOf $null; if (& $lostAllOf $recent) { " $($recent.LostText) $lostNote" } elseif ($recent.Error) { " $($recent.Text)" } }) $eventsText." -Indent 5; & $showEvents 5 }
             elseif ($state.Problems.ContainsKey('Copias')) { Write-Status AVISO "$label tiene las instantáneas habilitadas, pero $copiesText ($($state.Problems['Copias']))." -Indent 5 }
             elseif ($readError) { Write-Status AVISO "$label tiene las instantáneas habilitadas ($copiesText), pero no se ha podido leer el resultado de su tarea: $readError." -Indent 5 }
-            elseif ($volume.Copies.Count -eq 0 -and $running) { Write-Status AVISO "$label tiene las instantáneas habilitadas, y ahora se está haciendo la primera copia: repite esta opción en unos minutos para comprobarla." -Indent 5 }
-            elseif ($volume.Copies.Count -eq 0 -and $neverRun) { Write-Status AVISO "$label tiene las instantáneas habilitadas, pero todavía no hay ninguna copia$nextText. Comprueba después con esta opción que se ha hecho." -Indent 5 }
-            elseif ($volume.Copies.Count -eq 0) { Write-Status AVISO "$label tiene las instantáneas habilitadas, pero no hay ninguna copia$nextText. $((& $lossOf $lastRun -NoCopies).Text) $eventsText." -Indent 5; & $showEvents 5 }
-            elseif ($lastRun -and $volume.LastCopy -and ([datetime]$lastRun - [datetime]$volume.LastCopy).TotalHours -gt 1) { Write-Status AVISO "$label tiene las instantáneas habilitadas, pero la copia de la última vez que se lanzó su tarea ($(([datetime]$lastRun).ToString($dateFormat)), sin error) no está: $copiesText$nextText. $((& $lossOf $lastRun).Text) $eventsText." -Indent 5; & $showEvents 5 }
+            elseif ($volume.Copies.Count -eq 0 -and $running) { Write-Status AVISO "$label tiene las instantáneas habilitadas, sin ninguna copia, y ahora se está haciendo una: repite esta opción en unos minutos para comprobarla.$(& $lostBefore)" -Indent 5 }
+            elseif ($volume.Copies.Count -eq 0 -and $neverRun) { Write-Status AVISO "$label tiene las instantáneas habilitadas, pero no hay ninguna copia: su tarea no se ha lanzado nunca$nextText. Comprueba después con esta opción que se ha hecho una.$(& $lostBefore)" -Indent 5 }
+            elseif ($volume.Copies.Count -eq 0) { Write-Status AVISO "$label tiene las instantáneas habilitadas, pero no hay ninguna copia$nextText. $(& $lossText (& $lossOf $lastRun -NoCopies)) $eventsText." -Indent 5; & $showEvents 5 }
+            elseif ($lastRun -and $volume.LastCopy -and ([datetime]$lastRun - [datetime]$volume.LastCopy).TotalHours -gt 1) { Write-Status AVISO "$label tiene las instantáneas habilitadas, pero la copia de la última vez que se lanzó su tarea ($(([datetime]$lastRun).ToString($dateFormat)), sin error) no está: $copiesText$nextText. $(& $lossText (& $lossOf $lastRun)) $eventsText." -Indent 5; & $showEvents 5 }
             elseif ($neverRun -and $volume.LastCopy -and ((Get-Date) - [datetime]$volume.LastCopy).TotalDays -gt 7) { Write-Status AVISO "$label tiene las instantáneas habilitadas, pero su tarea todavía no se ha lanzado nunca: $copiesText$nextText. Comprueba después con esta opción que se ha hecho una nueva." -Indent 5 }
             elseif (-not $next -and (& $withoutHour $volume.ActiveTasks)) { Write-Status AVISO "$label tiene las instantáneas habilitadas ($copiesText), pero su tarea no tiene hora: se lanza al arrancar, al iniciar sesión o con un evento, y no se sabe cuándo se hará la próxima copia. Si no es a propósito, $(if ($core) { 'ponle un horario' } else { 'ponle un horario en Propiedades del disco > Instantáneas' })." -Indent 5 }
             elseif (-not $next) { Write-Status AVISO "$label tiene las instantáneas habilitadas ($copiesText), pero su tarea no tiene próxima ejecución: no se harán más copias. $(if ($core) { 'Ponle otro horario' } else { 'Revisa su horario en Propiedades del disco > Instantáneas' })." -Indent 5; & $showSchedule $volume.ActiveTasks[0] 5 }
             else {
                 # Funcionan, pero puede que Windows acabe de perder las anteriores: solo si no queda ninguna de antes
                 $loss = & $lossOf $null
-                $firstCopy = @($volume.Copies | ForEach-Object { $_.InstallDate } | Where-Object { $_ } | Sort-Object | Select-Object -First 1)[0]
-                if ($loss.LostAll -and (-not $firstCopy -or [datetime]$firstCopy -gt $loss.LostAll)) { Write-Status AVISO "$label ya las tiene habilitadas ($copiesText$nextText), pero las copias anteriores se han perdido. $($loss.Text)" -Indent 5 }
+                if (& $lostAllOf $loss) { Write-Status AVISO "$label ya las tiene habilitadas ($copiesText$nextText), pero las copias anteriores se han perdido. $($loss.LostText) $lostNote" -Indent 5 }
                 else {
                     Write-Status OK "$label ya las tiene habilitadas: $copiesText$nextText." -Indent 5
                     Add-SessionLine -Key 'Instantaneas' -Level OK -Text "$label ya las tenía habilitadas: $copiesText$nextText."
                     if ($loss.Error) { Write-Status INFO "no se ha podido leer en el registro del sistema si Windows ha borrado copias por falta de espacio: $($loss.Error)." -Indent 5 -Unread }
+                    # Con una copia anterior al principio del registro, se sabe que desde ella no se han perdido todas
+                    elseif ($loss.LogText -and (-not $loss.LogStart -or -not $firstCopy -or [datetime]$firstCopy -gt $loss.LogStart)) { Write-Status INFO "$($loss.LogText): no se sabe si antes Windows perdió copias por falta de espacio." -Indent 5 -Unread }
                 }
             }
+            if ($logUnread.Any -and $script:SessionSections.ContainsKey('Instantaneas')) { $script:SessionSections['Instantaneas'].Partial = $true }
         }
         elseif ($volume.Tasks.Count -gt 0) {
             foreach ($task in $volume.Tasks) {
@@ -7150,14 +7451,16 @@ function New-PrivilegedAdminUser {
         $existingLevel = 'INFO'
         if ($existing.FoundOn -contains $dcServer) {
             try {
-                $existingUser = @(Get-ADUser -LDAPFilter "(sAMAccountName=$(ConvertTo-LdapFilterText $samAccountName))" -Server $dcServer -Properties MemberOf, primaryGroupID -ErrorAction Stop) | Select-Object -First 1
+                $existingUser = @(Get-ADUser -LDAPFilter "(sAMAccountName=$(ConvertTo-LdapFilterText $samAccountName))" -Server $dcServer -Properties MemberOf, primaryGroupID, AccountExpirationDate, LockedOut -ErrorAction Stop) | Select-Object -First 1
                 $adminGroup = Get-ADGroup -Identity "$($domain.DomainSID)-512" -Server $dcServer -ErrorAction Stop
                 $existingIssues = @(
                     if (-not $existingUser.Enabled) { 'está deshabilitada' }
+                    if ($existingUser.AccountExpirationDate -and $existingUser.AccountExpirationDate -le (Get-Date)) { "caducó el $($existingUser.AccountExpirationDate.ToString('dd/MM/yyyy'))" }
+                    if ($existingUser.LockedOut) { 'está bloqueada' }
                     # El grupo principal de la cuenta no sale en MemberOf
                     if ($existingUser.primaryGroupID -ne 512 -and @($existingUser.MemberOf) -notcontains "$($adminGroup.DistinguishedName)") { "no es miembro directo de '$($adminGroup.Name)'" }
                 )
-                if ($existingIssues.Count -gt 0) { $existingLevel = 'AVISO'; $existingState = " Ojo: $($existingIssues -join ' y ')." } else { $existingState = " Está habilitada y es miembro de '$($adminGroup.Name)'." }
+                if ($existingIssues.Count -gt 0) { $existingLevel = 'AVISO'; $existingState = " Ojo: $(Join-SpanishList $existingIssues)." } else { $existingState = " Está habilitada y es miembro de '$($adminGroup.Name)'." }
             }
             catch { $existingLevel = 'AVISO'; $existingState = " No se ha podido leer si está habilitada ni sus grupos: $("$($_.Exception.Message)".Trim().TrimEnd('.'))." }
             Write-Host $existingState.Trim() -ForegroundColor Yellow
@@ -7469,6 +7772,19 @@ function Write-ZoneShutdown {
 # a este DC, porque solo se replican a los DNS de su dominio.
 # En $script:ReverseZonesUnread queda lo que no se ha podido mirar: allí puede haber una zona que no sale en la lista.
 $script:ReverseZonesUnread = @()
+# Tipo de una zona guardada en AD, según su atributo dnsProperty: Primary, Stub (rutas internas) o Forwarder (reenviador
+# condicional). Vacío si no se ha podido leer. Cada valor es una propiedad: longitud del dato, en el byte 0; identificador, en
+# el 16 (1 es el tipo de zona), y el dato, desde el 20
+function Get-AdZoneType {
+    param($Properties)
+    foreach ($property in @($Properties)) {
+        $bytes = [byte[]]@($property)
+        if ($bytes.Length -lt 24 -or [BitConverter]::ToUInt32($bytes, 16) -ne 1 -or [BitConverter]::ToUInt32($bytes, 0) -lt 4) { continue }
+        switch ([BitConverter]::ToUInt32($bytes, 20)) { 1 { return 'Primary' } 3 { return 'Stub' } 4 { return 'Forwarder' } }
+    }
+    return ''
+}
+
 function Get-PendingReverseZones {
     param([Parameter(Mandatory)]$Domain, [Parameter(Mandatory)]$Forest, [string[]]$OtherDCs = @())
     $script:ReverseZonesUnread = @()
@@ -7516,9 +7832,9 @@ function Get-PendingReverseZones {
         }
         foreach ($container in "CN=MicrosoftDNS,DC=DomainDnsZones,$otherDn", "CN=MicrosoftDNS,CN=System,$otherDn") {
             try {
-                $zones += Get-ADObject -Server $otherServer -SearchBase $container -SearchScope OneLevel -LDAPFilter $zoneFilter -ErrorAction Stop |
+                $zones += Get-ADObject -Server $otherServer -SearchBase $container -SearchScope OneLevel -LDAPFilter $zoneFilter -Properties dnsProperty -ErrorAction Stop |
                     Where-Object { $_.Name -notlike '..*' } |
-                    ForEach-Object { [PSCustomObject]@{ Zone = $_.Name; Source = 'OtherDomain'; Domain = $otherDomain } }
+                    ForEach-Object { [PSCustomObject]@{ Zone = $_.Name; Source = 'OtherDomain'; Domain = $otherDomain; ZoneType = Get-AdZoneType -Properties $_.dnsProperty } }
             }
             catch {
                 if (-not (& $isMissing $_)) { $script:ReverseZonesUnread += "el dominio $otherDomain" }
@@ -7750,9 +8066,10 @@ function Get-NetlogonDnsSetting {
     }
 }
 
-# Registros que este DC no ha podido registrar en DNS en los últimos 7 días, según Windows: 5773, 5774 y 5781 de Netlogon (localizador y
-# alias; lo reintenta cada hora) y 8003-8020 del cliente DNS (su dirección, A, y su registro inverso, PTR; cada 24 horas). Items,
-# uno por registro: Kind (Srv, Domain, Host o Ptr), Name, Type, Data (vacío si el evento no trae la dirección), Server, Reason y Last. Read: eventos encontrados. Since: desde
+# Registros que este DC no ha podido registrar en DNS en los últimos 7 días, según Windows: 5773, 5774, 5781 y 5782 de Netlogon (localizador
+# y alias; lo reintenta cada hora), 5813 y 5815, también de Netlogon (un RODC se los pide a un DC de escritura, que se niega o no
+# contesta), y 8003-8020 del cliente DNS (su dirección, A, y su registro inverso, PTR; cada 24 horas). Items, uno por registro: Event,
+# Kind (Srv, Domain, Host o Ptr), Name, Type, Data (vacío si el evento no trae la dirección), Server, Reason y Last. Read: eventos encontrados. Since: desde
 # cuándo hay eventos en el registro Sistema, si no hay ninguno. Error: si no se ha podido leer
 function Get-DnsRegistrationFailure {
     param([switch]$SkipNetlogon, [switch]$SkipClient)
@@ -7765,7 +8082,7 @@ function Get-DnsRegistrationFailure {
     }
     $from = (Get-Date).AddDays(-7)
     $filters = @(
-        if (-not $SkipNetlogon) { @{ LogName = 'System'; ProviderName = 'NETLOGON'; Id = 5773, 5774, 5781; StartTime = $from } }
+        if (-not $SkipNetlogon) { @{ LogName = 'System'; ProviderName = 'NETLOGON'; Id = 5773, 5774, 5781, 5782, 5813, 5815; StartTime = $from } }
         if (-not $SkipClient) { @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-DNS-Client'; Id = 8003..8020; StartTime = $from } }
     )
     $items = @{}
@@ -7789,6 +8106,14 @@ function Get-DnsRegistrationFailure {
                 # La zona no admite actualizaciones dinámicas: solo dice el servidor, y no anota el 5774 de cada registro (26/12, laboratorio)
                 elseif ($id -eq 5773) { @{ Kind = 'Domain'; Name = ''; Type = ''; Data = "$($values[0])"; Server = "$($values[0])"; Reason = 'la zona no admite actualizaciones dinámicas: permítelas (solo seguras) o añade a mano los registros del netlogon.dns de este DC' } }
                 elseif ($id -eq 5781) { @{ Kind = 'Domain'; Name = "$($values[0])".TrimEnd('.'); Type = ''; Data = ''; Server = ''; Reason = '' } }
+                # Solo traen el error: ni los registros ni el servidor
+                elseif ($id -eq 5782) { @{ Kind = 'Domain'; Name = ''; Type = ''; Data = ''; Server = ''; Reason = & $reasonOf $values[0] } }
+                elseif ($id -eq 5815) { @{ Kind = 'Domain'; Name = ''; Type = ''; Data = ''; Server = ''; Reason = "no ha podido pedírselo a un DC de escritura por el canal seguro: $(& $reasonOf $values[0])" } }
+                elseif ($id -eq 5813) {
+                    $why = "lo ha rechazado $("$($values[1])".TrimStart('\')): $(& $reasonOf $values[2])"
+                    if ($values[0] -match '^(\S+)\s+\d+\s+IN\s+(\S+)\s+(?:\S+\s+)*?(\S+)$') { @{ Kind = 'Srv'; Name = $Matches[1].TrimEnd('.'); Type = $Matches[2].ToUpper(); Data = $Matches[3].TrimEnd('.'); Server = ''; Reason = $why } }
+                    else { @{ Kind = 'Domain'; Name = "$($values[0])".TrimEnd('.'); Type = ''; Data = ''; Server = ''; Reason = $why } }
+                }
                 else {
                     # 8003 a 8008, el adaptador; 8009 a 8014, su registro inverso; 8015 a 8020, su dirección
                     $isPtr = $id -ge 8009 -and $id -le 8014
@@ -7803,8 +8128,8 @@ function Get-DnsRegistrationFailure {
                 }
             )
             foreach ($item in $found) {
-                $key = "$($item.Kind)|$($item.Name)|$($item.Type)|$($item.Data)".ToLower()
-                if (-not $items.ContainsKey($key)) { $item.Last = $record.TimeCreated; $items[$key] = [PSCustomObject]$item }
+                $key = "$(if ($item.Kind -eq 'Domain') { $id })|$($item.Kind)|$($item.Name)|$($item.Type)|$($item.Data)".ToLower()
+                if (-not $items.ContainsKey($key)) { $item.Event = $id; $item.Last = $record.TimeCreated; $items[$key] = [PSCustomObject]$item }
             }
         }
     }
@@ -7853,22 +8178,35 @@ function Write-DnsRegistrationFailure {
         try { foreach ($entry in @(Get-NetIPAddress -AddressFamily IPv6 -ErrorAction Stop)) { $registersIp[(& $plain $entry.IPAddress)] = $SilentIndexes -notcontains [int]$entry.InterfaceIndex } }
         catch { if ("$($_.CategoryInfo.Category)" -ne 'ObjectNotFound') { $error6 = "$($_.Exception.Message)".Trim() } }
     }
-    $state = @{ Missing = @(); Failing = @(); Past = @(); Unread = @(); Reverse = @(); Old = @(); OldAddress = @(); Blind = @() }
+    $state = @{ Missing = @(); Failing = @(); Past = @(); Unread = @(); Reverse = @(); Old = @(); OldAddress = @(); OtherName = @(); Blind = @() }
+    $shortName = ($HostName -split '\.')[0]
     $readError = $null; $rootZones = @{}; $blindWhy = @()
     foreach ($item in $log.Items) {
         if ($item.Kind -eq 'Srv' -and $wanted.Count -gt 0 -and -not $wanted.Contains("$($item.Name)|$($item.Type)|$($item.Data)")) { $state.Old += $item; continue }
         if ($item.Kind -in 'Host', 'Ptr' -or ($item.Type -in 'A', 'AAAA' -and $wanted.Count -eq 0)) {
             $unreadIps = if ($item.Data -like '*:*') { $error6 } else { $AddressError }
-            if ($item.Kind -ne 'Srv' -and $HostName -and $item.Name -ne $HostName) { $state.OldAddress += $item; continue }
+            # Los del adaptador (8003 a 8008) pueden venir sin sufijo DNS o con el de esa conexión, que no es el del DC
+            if ($item.Kind -ne 'Srv' -and $shortName -and $item.Name -eq $shortName) { $item.Name = $HostName }
+            if ($item.Kind -ne 'Srv' -and $HostName -and $item.Name -ne $HostName) {
+                if ($item.Event -le 8008 -and ($item.Name -split '\.')[0] -eq $shortName -and $item.Data -and $registersIp[(& $plain $item.Data)]) { $state.OtherName += $item } else { $state.OldAddress += $item }
+                continue
+            }
             if (-not $item.Data) { $state.Blind += $item; $blindWhy += 'el evento no dice qué dirección era'; continue }
             if ($unreadIps -and -not $registersIp.ContainsKey((& $plain $item.Data))) { $state.Blind += $item; $blindWhy += "no se han podido leer las direcciones de este DC ($($unreadIps.TrimEnd('.')))"; continue }
             if (-not $registersIp[(& $plain $item.Data)]) { $state.OldAddress += $item; continue }
         }
-        if ($item.Kind -eq 'Ptr') { $state.Reverse += $item; continue }
-        # Sigue pasando si se ha repetido en el último intento (cada hora Netlogon, cada 24 el cliente DNS, con margen)
+        if ($item.Kind -eq 'Ptr') {
+            $answer = Get-DnsAnswer -Name (& $plain $item.Data) -Type PTR -Server $Server
+            $found = if ($answer.State -eq 'Error') { "$($answer.Error)".Trim() } else { @($answer.Records | ForEach-Object { "$($_.NameHost)".TrimEnd('.') }) -contains $item.Name }
+            $item | Add-Member -NotePropertyName InDns -NotePropertyValue $found -Force
+            $state.Reverse += $item
+            continue
+        }
+        # Sigue pasando si se ha repetido hace poco. Netlogon lo intenta cada hora, pero no vuelve a anotar un fallo igual hasta que pasa
+        # DuplicateEventlogTimeout (4 horas de serie): con menos de 6 horas, un fallo que sigue parecería resuelto. El cliente DNS, cada 24
         # El 5773 es la respuesta de un servidor DNS que ya contesta: no es cosa del arranque
-        $noUpdates = $item.Kind -eq 'Domain' -and -not $item.Name
-        $still = $item.Last -gt (Get-Date).AddHours($(if ($item.Kind -eq 'Host') { -26 } else { -3 })) -and -not ($boot -and $item.Last -lt $boot.AddMinutes($(if ($noUpdates) { 0 } else { 30 })))
+        $noUpdates = $item.Event -eq 5773
+        $still = $item.Last -gt (Get-Date).AddHours($(if ($item.Kind -eq 'Host') { -26 } else { -6 })) -and -not ($boot -and $item.Last -lt $boot.AddMinutes($(if ($noUpdates) { 0 } else { 30 })))
         $present = $null
         if ($item.Kind -ne 'Domain' -and -not $readError) {
             # En un dominio hijo, 'no existe' solo vale si ese servidor DNS llega a la zona del dominio raíz
@@ -7890,13 +8228,20 @@ function Write-DnsRegistrationFailure {
         else { $state.Past += $item }
     }
     # Nombre, motivo y servidor, sin repetir el motivo en cada registro
+    $nameOf = {
+        param($Item)
+        if ($Item.Kind -ne 'Domain') { "$($Item.Name) ($($Item.Type))" }
+        elseif (-not $Item.Name) { "los registros de localización de este DC (evento $($Item.Event), que no dice cuáles)" }
+        elseif ($Item.Event -eq 5781) { "los del dominio DNS '$($Item.Name)' (evento 5781, que no dice cuáles)" }
+        else { "'$($Item.Name)' (evento $($Item.Event))" }
+    }
     $detailOf = {
         param($Items)
         $parts = foreach ($group in @($Items | Group-Object { "$($_.Reason)|$(if ($_.Kind -ne 'Domain' -or $_.Name) { $_.Server })" })) {
             $first = $group.Group[0]
             $servers = @($group.Group | ForEach-Object { $_.Server } | Where-Object { $_ -match '^[0-9a-fA-F.:]+$' } | Select-Object -Unique)
             $why = @(if ($servers.Count -gt 0) { "en $(Join-SpanishList $servers)" }; if ($first.Reason) { $first.Reason })
-            "$(Join-SpanishList @($group.Group | ForEach-Object { if ($_.Kind -eq 'Domain' -and -not $_.Name) { 'los registros de localización de este DC (evento 5773, que no dice cuáles)' } elseif ($_.Kind -eq 'Domain') { "los del dominio DNS '$($_.Name)' (evento 5781, que no dice cuáles)" } else { "$($_.Name) ($($_.Type))" } } | Select-Object -Unique) -Max 5)$(if ($why.Count -gt 0) { ": $($why -join ', ')" })"
+            "$(Join-SpanishList @($group.Group | ForEach-Object { & $nameOf $_ } | Select-Object -Unique) -Max 5)$(if ($why.Count -gt 0) { ": $($why -join ', ')" })"
         }
         "$($parts -join '; '). Último intento fallido: $(@($Items | Sort-Object Last | Select-Object -Last 1)[0].Last.ToString('dd/MM/yyyy HH:mm'))"
     }
@@ -7904,7 +8249,7 @@ function Write-DnsRegistrationFailure {
         Write-Status AVISO "Windows ha anotado que no pudo registrar en DNS, y siguen sin estar: $(& $detailOf $state.Missing).$(if ($Netlogon.Avoid.Count -gt 0) { ' Si alguno es de los que Netlogon tiene orden de no registrar (arriba), es normal.' })"
     }
     if ($state.Failing.Count -gt 0) {
-        Write-Status AVISO "Windows sigue sin poder registrar o renovar en DNS: $(& $detailOf $state.Failing).$(if (@($state.Failing | Where-Object { $_.Kind -ne 'Domain' }).Count -gt 0) { ' Los que se han podido comprobar están ahora en el DNS, pero si no se renuevan, la limpieza de registros antiguos puede borrarlos.' }) Si lo has corregido después, este aviso deja de salir a las 3 horas de ese intento (un día, si es su dirección)."
+        Write-Status AVISO "Windows sigue sin poder registrar o renovar en DNS: $(& $detailOf $state.Failing).$(if (@($state.Failing | Where-Object { $_.Kind -ne 'Domain' }).Count -gt 0) { ' Los que se han podido comprobar están ahora en el DNS, pero si no se renuevan, la limpieza de registros antiguos puede borrarlos.' }) Si lo has corregido después, este aviso deja de salir a las 6 horas de ese intento (un día, si es su dirección)."
     }
     if ($state.Old.Count -gt 0) {
         Write-Status INFO "Windows anotó fallos con registros que este DC ya no tiene que registrar (no están en su netlogon.dns): $(& $detailOf $state.Old)."
@@ -7912,13 +8257,25 @@ function Write-DnsRegistrationFailure {
     if ($state.Past.Count -gt 0) {
         # Recién arrancado, todavía no ha tocado el siguiente intento
         $early = $boot -and $boot -gt (Get-Date).AddMinutes(-90) -and @($state.Past | Where-Object { $_.Last -ge $boot }).Count -gt 0
-        Write-Status INFO "Windows anotó fallos al registrar en DNS que no se han repetido$(if (@($state.Past | Where-Object { $_.Kind -ne 'Domain' }).Count -gt 0) { ', y los registros están' }): $(& $detailOf $state.Past).$(if (@($state.Past | Where-Object { $_.Kind -ne 'Domain' -or $_.Name }).Count -gt 0) { ' Es habitual al arrancar, antes de que responda el DNS.' })$(if ($early) { ' Este DC acaba de arrancar y Netlogon lo reintenta cada hora: repite la opción 6 dentro de un rato para confirmarlo.' })"
+        # Solo de los que cayeron en el último arranque se sabe que son de él
+        $atBoot = if ($boot) { @($state.Past | Where-Object { $_.Event -ne 5773 -and $_.Last -ge $boot -and $_.Last -lt $boot.AddMinutes(30) }).Count } else { 0 }
+        Write-Status INFO "Windows anotó fallos al registrar en DNS, sin ninguno más desde entonces$(if (@($state.Past | Where-Object { $_.Kind -ne 'Domain' }).Count -gt 0) { ', y los registros están' }): $(& $detailOf $state.Past).$(if ($atBoot -gt 0) { " $(if ($atBoot -eq $state.Past.Count) { 'Es habitual al arrancar' } else { 'Los de justo después del último arranque son habituales' }), antes de que responda el DNS." })$(if ($early) { ' Este DC acaba de arrancar y Netlogon lo reintenta cada hora: repite la opción 6 dentro de un rato para confirmarlo.' })"
     }
     if ($state.Unread.Count -gt 0) {
         Write-Status INFO "Windows anotó que no pudo registrar en DNS $(& $detailOf $state.Unread). No se ha podido comprobar en $Server si ya están$(if ($readError) { ": $($readError.TrimEnd('.'))" } else { ': no llega a la zona del dominio raíz del bosque' })." -Unread
     }
-    if ($state.Reverse.Count -gt 0) {
-        Write-Status INFO "Windows anotó que no pudo registrar el registro inverso (PTR) de $(Join-SpanishList @($state.Reverse | ForEach-Object { $_.Data } | Select-Object -Unique)): $(Join-SpanishList @($state.Reverse | ForEach-Object { $_.Reason } | Where-Object { $_ } | Select-Object -Unique) -Max 2). No impide encontrar este DC; suele ser porque no hay zona inversa o no admite actualizaciones (apartado 3)."
+    # Si el registro inverso está ahora en el DNS, se pregunta; la causa solo se supone si falta
+    foreach ($group in @($state.Reverse | Group-Object { "$($_.InDns)" })) {
+        $found = $group.Group[0].InDns
+        $lastReverse = @($group.Group | Sort-Object Last | Select-Object -Last 1)[0].Last
+        $reasons = @($group.Group | ForEach-Object { $_.Reason } | Where-Object { $_ } | Select-Object -Unique)
+        $endText = if ($found -is [string]) { "No se ha podido comprobar en $Server si ya está: $($found.TrimEnd('.'))." }
+            elseif ($found) { "Ahora está en el DNS$(if ($lastReverse -gt (Get-Date).AddHours(-26)) { ', pero si no se renueva, la limpieza de registros antiguos puede borrarlo' })." }
+            else { 'Sigue sin estar. No impide encontrar este DC; puede ser porque no hay zona inversa o no admite actualizaciones (apartado 3).' }
+        Write-Status INFO "Windows anotó que no pudo registrar el registro inverso (PTR) de $(Join-SpanishList @($group.Group | ForEach-Object { $_.Data } | Select-Object -Unique))$(if ($reasons.Count -gt 0) { ": $(Join-SpanishList $reasons -Max 2)" }). Último intento fallido: $($lastReverse.ToString('dd/MM/yyyy HH:mm')). $endText" -Unread:($found -is [string])
+    }
+    if ($state.OtherName.Count -gt 0) {
+        Write-Status INFO "Windows ha anotado fallos al registrar la dirección de este DC con otro nombre: $(Join-SpanishList @($state.OtherName | ForEach-Object { "$($_.Name) ($($_.Type), $($_.Data))" } | Select-Object -Unique) -Max 5). Es el del sufijo DNS de esa conexión, no el del DC ($HostName), que es por el que lo buscan los demás. Si no hace falta, desmarca en la tarjeta 'Usar el sufijo DNS de esta conexión para registro en DNS'."
     }
     if ($state.OldAddress.Count -gt 0) {
         Write-Status INFO "Windows ha anotado fallos al registrar en DNS nombres o direcciones que este DC ya no tiene o no registra: $(Join-SpanishList @($state.OldAddress | ForEach-Object { "$($_.Name) ($($_.Type)$(if ($_.Data) { ", $($_.Data)" }))" } | Select-Object -Unique) -Max 5). No hay nada que corregir por eso."
@@ -7933,8 +8290,9 @@ function Write-DnsRegistrationFailure {
 # Cards: tarjetas con Alias, IsMain, Addresses y AllAddresses. OtherDcs: resultado de Get-OtherDomainDcAddresses (o $null).
 # OffIps: direcciones de las tarjetas de este DC sin conexión: son suyas, aunque ahora no llegue nadie a ellas.
 # OwnIps: todas las de este DC. Las que no están en ninguna tarjeta activa son de otra interfaz (la de acceso remoto, RRAS).
+# AutomaticIps: las automáticas (169.254.x.x) de este DC, como la de la tarjeta interna de una iDRAC o una iLO.
 function Test-DcAddressRecord {
-    param($Domain, $Forest, $ThisDc, $AllDcs, $Cards, [string]$Server, $Netlogon, $OtherDcs, [string[]]$OffIps = @(), [string[]]$OwnIps = @())
+    param($Domain, $Forest, $ThisDc, $AllDcs, $Cards, [string]$Server, $Netlogon, $OtherDcs, [string[]]$OffIps = @(), [string[]]$OwnIps = @(), [string[]]$AutomaticIps = @())
     $myHost = "$($ThisDc.HostName)"
     $problems = $false; $unread = $false
     # La dirección de una tarjeta sin conexión puede usarla ahora otro DC: entonces ya no es de este
@@ -7942,7 +8300,15 @@ function Test-DcAddressRecord {
     $OffIps = @($OffIps | Where-Object { $_ -and $otherDcIps -notcontains $_ })
     $cardByIp = @{}
     foreach ($card in $Cards) { foreach ($ip in $card.AllAddresses) { $cardByIp[$ip] = $card } }
-    $extraIps = @($OwnIps | Where-Object { $_ -and -not $cardByIp.ContainsKey($_) -and $OffIps -notcontains $_ -and $otherDcIps -notcontains $_ })
+    $extraIps = @(@($OwnIps) + @($AutomaticIps) | Where-Object { $_ -and -not $cardByIp.ContainsKey($_) -and $OffIps -notcontains $_ -and $otherDcIps -notcontains $_ })
+    $extraTextOf = {
+        param($Ips)
+        $texts = @()
+        if (@($Ips | Where-Object { $AutomaticIps -notcontains $_ }).Count -gt 0) { $texts += "$extraText ($script:RrasDnsUrl)." }
+        $own = @($Ips | Where-Object { $AutomaticIps -contains $_ })
+        if ($own.Count -gt 0) { $texts += "$(Join-SpanishList $own): $(if ($own.Count -gt 1) { 'son de este DC, pero automáticas' } else { 'es de este DC, pero automática' }), de una tarjeta sin configurar (por ejemplo, la interna de una iDRAC o una iLO), y los clientes que $(if ($own.Count -gt 1) { 'las' } else { 'la' }) reciban no llegan a él. Antes de borrar esos registros, desmarca en esa tarjeta 'Registrar en DNS las direcciones de esta conexión' (Propiedades de TCP/IPv4 > Opciones avanzadas > DNS) o deshabilítala si no se usa: si no, pueden volver a crearse." }
+        $texts -join ' '
+    }
     $extraText = 'Son de este DC, pero no de una tarjeta de red activa (por ejemplo, la interfaz de acceso remoto, RRAS): los clientes que las reciban pueden no llegar a él. No basta con borrar esos registros, porque Windows los vuelve a crear: hay que evitar que los registre'
     # Una segunda tarjeta con puerta de enlace que no se registra en el DNS a propósito (copias, gestión) no tiene que estar.
     # Si no se registra ninguna, se miran todas: ahí la falta del registro sí es un problema
@@ -7986,7 +8352,7 @@ function Test-DcAddressRecord {
         }
         if ($extra.Count -gt 0) {
             $problems = $true
-            Write-Status AVISO "el DNS da para $myHost también $(Join-SpanishList $extra). $extraText ($script:RrasDnsUrl)."
+            Write-Status AVISO "el DNS da para $myHost también $(Join-SpanishList $extra). $(& $extraTextOf $extra)"
         }
         if ($ownRecords.Count -gt 0 -and $missing.Count -eq 0 -and $wrong.Count -eq 0 -and $offline.Count -eq 0 -and $extra.Count -eq 0) { Write-Status OK "Registros A de ${myHost}: $($ownRecords -join ', ')" }
     }
@@ -8070,7 +8436,7 @@ function Test-DcAddressRecord {
         $extra = @($records | Where-Object { $extraIps -contains $_ -and $check.Known[$_] -eq $myHost })
         if ($extra.Count -gt 0) {
             $good = $false; $problems = $true
-            Write-Status AVISO "los registros A $($check.Desc) ($($check.Name)) incluyen $(Join-SpanishList $extra). $extraText ($script:RrasDnsUrl)."
+            Write-Status AVISO "los registros A $($check.Desc) ($($check.Name)) incluyen $(Join-SpanishList $extra). $(& $extraTextOf $extra)"
         }
         $strange = @($records | Where-Object { -not $check.Known.ContainsKey($_) })
         if ($strange.Count -gt 0) {
@@ -8144,14 +8510,16 @@ function Test-DnsConfiguration {
     # Por qué no se han podido leer las tarjetas o sus direcciones: entonces no se dice que falten
     $cardsError = $null
     $addressErrors = @()
-    $ownAddresses = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue -ErrorVariable addressErrors |
-        Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' })
+    $allAddresses = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue -ErrorVariable addressErrors)
+    $ownAddresses = @($allAddresses | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' })
+    $automaticIps = @($allAddresses | Where-Object { $_.IPAddress -like '169.254.*' } | ForEach-Object { "$($_.IPAddress)" })
     if (@($addressErrors).Count -gt 0) { $cardsError = "$(@($addressErrors)[0])" }
     $ownIPs = @($ownAddresses | Select-Object -ExpandProperty IPAddress)
     # Las de tarjetas sin enlace: una dirección fija sigue puesta aunque se desconecte el cable
     $ipInterfaces = @(Get-NetIPInterface -AddressFamily IPv4 -ErrorAction SilentlyContinue)
     $offIndexes = @($ipInterfaces | Where-Object { "$($_.ConnectionState)" -eq 'Disconnected' } | ForEach-Object { [int]$_.InterfaceIndex })
     $offIps = @($ownAddresses | Where-Object { $offIndexes -contains [int]$_.InterfaceIndex } | Select-Object -ExpandProperty IPAddress)
+    $activeIps = @($ownIPs | Where-Object { $offIps -notcontains $_ })
     $myHost = "$($thisDc.HostName)"
     $dcByIp = @{}
     foreach ($dc in $allDcs) {
@@ -8441,7 +8809,8 @@ function Test-DnsConfiguration {
                 if ($negativeAnswer.ContainsKey($index)) { "$server (responde, pero no resuelve este dominio: $($negativeAnswer[$index]))" }
                 elseif (& $isForestDc $server) {
                     if ((Get-DCReachability -ComputerName $server) -ne 'Down') { "$server (el DC responde, pero su servicio DNS no)" }
-                    else { "$server (el DC no responde: apagado, sin red o bloqueado por un cortafuegos)" }
+                    # Encendido con su AD parado tampoco contesta por LDAP ni por ADWS
+                    else { "$server (el DC no responde: $(Get-DCDownReason -ComputerName $server))" }
                 }
                 else { "$server (servicio DNS de este DC)" }
             })
@@ -8715,7 +9084,9 @@ function Test-DnsConfiguration {
                     Sort-Object { $_.Source -ne 'AD' }, { [bool]$_.Local }, { [bool]$_.Shutdown } |
                     Select-Object -First 1
                 # Zona de otro dominio con ámbito de dominio: no llegará nunca a este DC
-                $otherDomainZone = $matchingZones | Where-Object { $_.Source -eq 'OtherDomain' } | Select-Object -First 1
+                # También puede ser un reenviador o una zona de rutas internas: eso no es una copia de los registros
+                $otherDomainZone = $matchingZones | Where-Object { $_.Source -eq 'OtherDomain' } | Sort-Object { "$($_.ZoneType)" -ne 'Primary' }, { [bool]"$($_.ZoneType)" } | Select-Object -First 1
+                $otherPointerText = switch ("$($otherDomainZone.ZoneType)") { 'Forwarder' { 'un reenviador condicional' } 'Stub' { 'una zona de rutas internas' } }
                 # Si no está en ningún DC de este dominio, el DNS de este DC puede llegar a ella en otro servidor (el de otro
                 # dominio o uno de la empresa): el PTR se registra y se consulta allí
                 $resolvedZone = if (-not $covering -and -not $pendingZone -and $dnsQueryServer) { Find-ResolvedReverseZone -IPAddress $address.IPAddress -Server $dnsQueryServer }
@@ -8725,10 +9096,21 @@ function Test-DnsConfiguration {
                     $coveredLength = 8 * (("$($covering.ZoneName)" -replace '\.in-addr\.arpa$', '').Split('.').Count)
                     if ($covering.IsShutdown -or $covering.IsPaused) { Write-ZoneShutdown -Zone $covering -Told $toldZones } else { Write-Status OK "$($address.IPAddress) está cubierta por la zona '$($covering.ZoneName)'." }
                     if ($coveredLength -gt $address.PrefixLength) { Write-Status INFO "la red de la tarjeta (/$($address.PrefixLength)) es mayor que esa zona (/$coveredLength): los equipos del resto de la red solo tienen PTR si hay otras zonas para ellos." -Indent 4 }
-                    if ($otherDomainZone) {
+                    if ($otherPointerText) {
+                        Write-Status INFO "el dominio '$($otherDomainZone.Domain)' tiene $otherPointerText para esta red ('$($otherDomainZone.Zone)'): no es otra copia, sino a qué servidores preguntan sus DNS por ella." -Indent 4
+                    }
+                    elseif ($otherDomainZone -and "$($covering.ZoneType)" -ne 'Primary') {
+                        $coveringText = switch ("$($covering.ZoneType)") { 'Secondary' { 'una copia de solo lectura (zona secundaria)' } 'Forwarder' { 'un reenviador condicional' } 'Stub' { 'una zona de rutas internas' } default { "una zona de tipo $($covering.ZoneType)" } }
+                        $masters = @($covering.MasterServers | Where-Object { $_ } | ForEach-Object { "$_" })
+                        Write-Status INFO "la de aquí es $coveringText$(if ($masters.Count -gt 0) { ", que depende de $(Join-SpanishList $masters)" }), y el dominio '$($otherDomainZone.Domain)' guarda '$($otherDomainZone.Zone)'$(if (-not $otherDomainZone.ZoneType) { ' (no se ha podido leer de qué tipo)' }). Si esos servidores son los suyos, es lo correcto: no elimines ninguna de las dos." -Indent 4
+                    }
+                    elseif ($otherDomainZone -and -not $otherDomainZone.ZoneType) {
+                        Write-Status AVISO "el dominio '$($otherDomainZone.Domain)' también tiene '$($otherDomainZone.Zone)' para esta red, y no se ha podido leer si es otra copia o un reenviador hacia la de aquí. Míralo en la consola DNS de uno de sus DCs. Si es una zona principal, son dos copias distintas y los PTR de cada dominio van a la suya."
+                    }
+                    elseif ($otherDomainZone) {
                         Write-Status AVISO "el dominio '$($otherDomainZone.Domain)' tiene otra zona para esta red ('$($otherDomainZone.Zone)'), con replicación solo a ese dominio: son dos copias distintas y los PTR de cada dominio van a la suya."
                         # Si la otra es más amplia, eliminarla dejaría sin PTR a las demás redes que cubre
-                        if ($otherDomainZone.Zone -eq $covering.ZoneName) { Write-Status INFO "Conviene dejar una sola para todo el bosque. Por este orden: elimina la de uno de los dos dominios, espera a que se replique y cambia la otra (Set-DnsServerPrimaryZone -Name <zona> -ReplicationScope Forest). Al revés, los DNS del dominio que conserva la suya la encuentran dos veces y no cargan la del bosque. Los equipos de la que se elimine tienen que volver a registrar su PTR (ipconfig /registerdns)." -Indent 4 }
+                        if ($otherDomainZone.Zone -eq $covering.ZoneName) { Write-Status INFO "Conviene dejar una sola para todo el bosque. Por este orden: elimina la de uno de los dos dominios, espera a que se replique y cambia la otra (Set-DnsServerPrimaryZone -Name <zona> -ReplicationScope Forest). Al revés, los DNS del dominio que conserva la suya la encuentran dos veces y no cargan la del bosque.$(if (-not $covering.IsDsIntegrated) { ' La de aquí es de archivo: si es la que conservas, antes hay que integrarla en AD.' }) Los equipos de la que se elimine tienen que volver a registrar su PTR (ipconfig /registerdns)." -Indent 4 }
                     }
                 }
                 elseif ($pendingZone.Source -eq 'AD') {
@@ -8751,14 +9133,19 @@ function Test-DnsConfiguration {
                     Write-Status AVISO "la zona '$($pendingZone.Zone)' ya existe en $($pendingZone.Source), pero aún no ha llegado a este DC. Llegará con la replicación de AD: en el mismo sitio, en unos minutos; entre sitios distintos, según el calendario del vínculo entre sitios (por defecto, cada 180 minutos). No hace falta crearla."
                     Write-Log INFO "Zona inversa '$($pendingZone.Zone)' presente en $($pendingZone.Source) y pendiente de replicar a este DC."
                 }
-                elseif ($otherDomainZone) {
-                    Write-Status AVISO "la zona '$($otherDomainZone.Zone)' ya existe, pero en el dominio '$($otherDomainZone.Domain)' y con replicación solo a ese dominio: los DNS de este dominio no la cargarán."
-                    Write-Status INFO "No crees otra: serían dos copias distintas y los PTR de cada dominio irían a la suya. Si esta red la usan varios dominios, cambia esa zona a replicación a todo el bosque en un DC de '$($otherDomainZone.Domain)': Set-DnsServerPrimaryZone -Name '$($otherDomainZone.Zone)' -ReplicationScope Forest" -Indent 4
-                    Write-Log INFO "Zona inversa '$($otherDomainZone.Zone)' presente en el dominio '$($otherDomainZone.Domain)' con ámbito de dominio: no se ofrece crear otra."
-                }
-                elseif ($resolvedZone) {
+                elseif ($resolvedZone -and ($otherPointerText -or -not $otherDomainZone)) {
                     Write-Status OK "$($address.IPAddress) está cubierta por la zona '$($resolvedZone.Zone)', de otro servidor DNS ($($resolvedZone.Primary)): el de este DC la resuelve."
                     Write-Status INFO "No crees otra aquí: taparía esa zona para todos los equipos que usan este DC como DNS." -Indent 4
+                }
+                elseif ($otherPointerText) {
+                    Write-Status AVISO "este DC no tiene ninguna zona para esta red, pero los DNS del dominio '$($otherDomainZone.Domain)' preguntan por '$($otherDomainZone.Zone)' a otros servidores: tienen $otherPointerText, que solo se replica a ese dominio."
+                    Write-Status INFO "No crees una zona nueva: sería una copia distinta de la que guardan esos servidores. Si este dominio tiene que resolver esa red, pon aquí $otherPointerText a los mismos servidores (Propiedades de esa entrada en la consola DNS de un DC de '$($otherDomainZone.Domain)')." -Indent 4
+                    Write-Log INFO "Zona inversa '$($otherDomainZone.Zone)' en el dominio '$($otherDomainZone.Domain)', de tipo $($otherDomainZone.ZoneType): no se ofrece crear otra."
+                }
+                elseif ($otherDomainZone) {
+                    Write-Status AVISO "la zona '$($otherDomainZone.Zone)' ya existe, pero en el dominio '$($otherDomainZone.Domain)' y con replicación solo a ese dominio: los DNS de este dominio no la cargarán."
+                    Write-Status INFO "No crees otra: serían dos copias distintas y los PTR de cada dominio irían a la suya. Si esta red la usan varios dominios$(if (-not $otherDomainZone.ZoneType) { ' y es una zona principal (no se ha podido leer de qué tipo es)' }), cambia esa zona a replicación a todo el bosque en un DC de '$($otherDomainZone.Domain)': Set-DnsServerPrimaryZone -Name '$($otherDomainZone.Zone)' -ReplicationScope Forest" -Indent 4
+                    Write-Log INFO "Zona inversa '$($otherDomainZone.Zone)' presente en el dominio '$($otherDomainZone.Domain)' con ámbito de dominio: no se ofrece crear otra."
                 }
                 else {
                     $unreadInAd = @($script:ReverseZonesUnread | Where-Object { "$_" -like 'AD (*' }).Count -gt 0
@@ -8973,7 +9360,7 @@ function Test-DnsConfiguration {
         foreach ($server in $otherResponding) { $respondingDnsServers.Add($server) }
         if ($otherResponding.Count -eq 0) {
             Write-Status AVISO "los registros de localización de AD no se han comprobado: el DNS de este DC no responde por sus zonas (arriba) y $(if ($cardsUnread) { 'no se han podido leer los demás servidores DNS de las tarjetas' } else { 'no hay otro servidor DNS en las tarjetas que resuelva el dominio' })."
-            Test-DnsSiteHygiene -Domain $domain -Forest $forest -AllDcs $allDcs -LocalDns $localDns -QueryServer $null -IsRodc $isRodc -WritableDnsServer $writableDnsServer
+            Test-DnsSiteHygiene -Domain $domain -Forest $forest -AllDcs $allDcs -LocalDns $localDns -QueryServer $null -IsRodc $isRodc -WritableDnsServer $writableDnsServer -OwnIps $activeIps
             Write-Log INFO "Comprobaciones de DNS finalizadas."
             return
         }
@@ -8986,7 +9373,7 @@ function Test-DnsConfiguration {
     if (-not $dnsQueryServer) {
         if ($cardsUnread) { Write-Status AVISO "los registros de localización de AD no se han comprobado: no se han podido leer los servidores DNS de las tarjetas (ver el apartado 1), y no hay otro al que consultarlos." }
         else { Write-Status FALLO "no hay ningún servidor DNS que responda y resuelva este dominio al que consultar los registros de localización de AD (ver el apartado 1)." }
-        Test-DnsSiteHygiene -Domain $domain -Forest $forest -AllDcs $allDcs -LocalDns $localDns -QueryServer $null -IsRodc $isRodc -WritableDnsServer $writableDnsServer
+        Test-DnsSiteHygiene -Domain $domain -Forest $forest -AllDcs $allDcs -LocalDns $localDns -QueryServer $null -IsRodc $isRodc -WritableDnsServer $writableDnsServer -OwnIps $activeIps
         Write-Log INFO "Comprobaciones de DNS finalizadas."
         return
     }
@@ -9058,7 +9445,7 @@ function Test-DnsConfiguration {
         $addressResult = [PSCustomObject]@{ Problems = $false; Unread = $true }
         Write-Status AVISO "los registros A de este DC, del dominio y del catálogo global no se han comprobado: no se han podido leer sus direcciones (ver el apartado 1). No borres ninguno por esto."
     }
-    else { $addressResult = Test-DcAddressRecord -Domain $domain -Forest $forest -ThisDc $thisDc -AllDcs $allDcs -Cards $cards -Server $dnsQueryServer -Netlogon $netlogon -OtherDcs $otherDomainDcs -OffIps $offIps -OwnIps $ownIPs }
+    else { $addressResult = Test-DcAddressRecord -Domain $domain -Forest $forest -ThisDc $thisDc -AllDcs $allDcs -Cards $cards -Server $dnsQueryServer -Netlogon $netlogon -OtherDcs $otherDomainDcs -OffIps $offIps -OwnIps $ownIPs -AutomaticIps $automaticIps }
     $silentCards = @($cards | Where-Object { $_.IsMain -and -not $_.Registers })
     if ($registrationOff) {
         Write-Status AVISO "este equipo no registra sus direcciones en DNS: lo impide $registrationOff. Si cambia la IP del DC, el DNS no se actualizará solo."
@@ -9077,7 +9464,7 @@ function Test-DnsConfiguration {
         if ($netlogon.NoDynamic) { Write-Status INFO "Con el registro automático de Netlogon desactivado, crea los que falten a mano (netlogon.dns); 'ipconfig /registerdns' registra solo la dirección del DC." }
         else { Write-Status INFO "Para volver a registrar los registros del DC: 'nltest /dsregdns' (localizador y alias) e 'ipconfig /registerdns' (dirección del DC). Los que sobran hay que borrarlos a mano. Comprueba también que las zonas admitan actualizaciones dinámicas seguras." }
     }
-    Test-DnsSiteHygiene -Domain $domain -Forest $forest -AllDcs $allDcs -LocalDns $localDns -QueryServer $dnsQueryServer -IsRodc $isRodc -WritableDnsServer $writableDnsServer
+    Test-DnsSiteHygiene -Domain $domain -Forest $forest -AllDcs $allDcs -LocalDns $localDns -QueryServer $dnsQueryServer -IsRodc $isRodc -WritableDnsServer $writableDnsServer -OwnIps $activeIps
     Write-Log INFO "Comprobaciones de DNS finalizadas."
 }
 
@@ -9125,13 +9512,49 @@ function Find-AdSubnet {
 function Get-NetlogonLineDate {
     param([string]$Line, [Parameter(Mandatory)][datetime]$Before)
     if ($Line -notmatch '^(\d\d)/(\d\d) (\d\d):(\d\d)') { return $null }
-    $part = @(1..4 | ForEach-Object { [int]$Matches[$_] })
+    $part = [int]$Matches[1], [int]$Matches[2], [int]$Matches[3], [int]$Matches[4]
     # Ocho años atrás: el 29 de febrero no está en todos
     for ($year = $Before.Year; $year -ge $Before.Year - 8; $year--) {
         try { $date = New-Object DateTime $year, $part[0], $part[1], $part[2], $part[3], 0 } catch { continue }
         if ($date -le $Before.AddHours(3)) { return $date }
     }
     return $null
+}
+
+# Clientes sin sitio (NO_CLIENT_SITE) de los netlogon.log indicados, del más antiguo al más reciente. Un archivo de 20 MB puede traer
+# cientos de miles: se lee de corrido y de cada equipo y dirección se guarda solo la última anotación.
+# Stamps: la fecha de las anotaciones, sin el año ('12/21 10:11') y sin repetir las seguidas, y StampFiles, su archivo. Clients: por
+# 'equipo|dirección', la posición de su fecha en Stamps (-1, sin fecha). AutomaticStamps: las posiciones de los que usan direcciones
+# automáticas o de enlace local. Error: si algún archivo no se ha podido leer entero
+function Read-NoSiteClient {
+    param([string[]]$Files)
+    $stamps = New-Object 'System.Collections.Generic.List[string]'
+    $stampFiles = New-Object 'System.Collections.Generic.List[string]'
+    $clients = @{}; $automaticStamps = @{}; $readError = $null
+    foreach ($file in $Files) {
+        $reader = $null; $last = ''
+        try {
+            # Netlogon lo tiene abierto para escribir en él
+            $stream = New-Object System.IO.FileStream -ArgumentList $file, ([IO.FileMode]::Open), ([IO.FileAccess]::Read), ([IO.FileShare]'ReadWrite, Delete')
+            $reader = New-Object System.IO.StreamReader -ArgumentList $stream
+            while ($null -ne ($line = $reader.ReadLine())) {
+                if ($line.IndexOf('NO_CLIENT_SITE:', [StringComparison]::OrdinalIgnoreCase) -lt 0 -or $line -notmatch 'NO_CLIENT_SITE:\s+(\S+)\s+(\S+)') { continue }
+                $client = $Matches[1]; $ip = $Matches[2]
+                $position = -1
+                if ($line.Length -ge 11) {
+                    $stamp = $line.Substring(0, 11)
+                    if ($stamp -eq $last) { $position = $stamps.Count - 1 }
+                    elseif ($stamp -match '^\d\d/\d\d \d\d:\d\d') { $stamps.Add($stamp); $stampFiles.Add($file); $last = $stamp; $position = $stamps.Count - 1 }
+                }
+                $key = "$client|$ip"
+                if ($position -ge 0 -or -not $clients.ContainsKey($key)) { $clients[$key] = $position }
+                if ($position -ge 0 -and ($ip -like '169.254.*' -or $ip -like 'fe80:*')) { $automaticStamps[$position] = $true }
+            }
+        }
+        catch { if (-not $readError) { $readError = "$($_.Exception.GetBaseException().Message)".Trim() } }
+        finally { if ($reader) { $reader.Close() } elseif ($stream) { $stream.Close() }; $stream = $null }
+    }
+    return [PSCustomObject]@{ Stamps = $stamps; StampFiles = $stampFiles; Clients = $clients; AutomaticStamps = $automaticStamps; Error = $readError }
 }
 
 # Último aviso de Netlogon de que se conectan equipos de redes sin subred de AD (evento 5807 del registro Sistema; no dice
@@ -9150,7 +9573,7 @@ function Get-NoSiteEvent {
 # Opción 6, apartado 5: lo que se va acumulando en DNS y en los sitios con los años y que la migración arrastra.
 # Solo lectura: la limpieza de DNS borra registros y, mal planteada, borra los buenos; aquí solo se explica.
 function Test-DnsSiteHygiene {
-    param($Domain, $Forest, $AllDcs, [bool]$LocalDns, [string]$QueryServer, [bool]$IsRodc, [string]$WritableDnsServer)
+    param($Domain, $Forest, $AllDcs, [bool]$LocalDns, [string]$QueryServer, [bool]$IsRodc, [string]$WritableDnsServer, [string[]]$OwnIps)
     Write-Host "`n[5/5] Sitios, subredes y limpieza de DNS" -ForegroundColor DarkCyan
     try { $configNC = (Get-ADRootDSE -ErrorAction Stop).configurationNamingContext }
     catch {
@@ -9162,6 +9585,10 @@ function Test-DnsSiteHygiene {
     try { $subnets = @(Get-ADReplicationSubnet -Filter * -Properties Site -ErrorAction Stop) }
     catch { Write-Status AVISO "no se pudieron leer las subredes de AD: $($_.Exception.Message)" }
     $subnetIndex = New-SubnetIndex -Subnets $subnets
+    # Con un solo sitio no hacen falta subredes: todos los equipos son de él. Si no se han podido leer, no se sabe
+    $sites = $null; $sitesError = $null
+    try { $sites = @(Get-ADReplicationSite -Filter * -ErrorAction Stop) } catch { $sitesError = $_ }
+    $singleSite = $null -ne $sites -and $sites.Count -eq 1
 
     # --- Clientes sin sitio: Netlogon los anota en netlogon.log (también en el .bak, la copia anterior) ---
     $logFiles = @("$env:windir\debug\netlogon.bak", "$env:windir\debug\netlogon.log" | Where-Object { Test-Path $_ })
@@ -9174,8 +9601,10 @@ function Test-DnsSiteHygiene {
         $dayOf = { param($Text) if ("$Text" -match '^(\d\d)/(\d\d) \d\d:\d\d') { "$($Matches[2])/$($Matches[1])" } }
         $noSite = @{}; $lastSeen = @{}; $subnetByIp = @{}
         $solved = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList ([StringComparer]::OrdinalIgnoreCase)
-        $logErrors = $null
-        $logMatches = @(Select-String -Path $logFiles -Pattern 'NO_CLIENT_SITE:\s+(\S+)\s+(\S+)' -ErrorAction SilentlyContinue -ErrorVariable logErrors)
+        $logSize = [Math]::Round((@(Get-Item -LiteralPath $logFiles -ErrorAction SilentlyContinue) | Measure-Object -Property Length -Sum).Sum / 1MB)
+        if ($logSize -ge 5) { Write-Host "Leyendo netlogon.log ($logSize MB): puede tardar unos segundos..." -ForegroundColor DarkGray }
+        $found = Read-NoSiteClient -Files $logFiles
+        $logErrors = $found.Error
         $firstDay = Get-Content -Path $logFiles[0] -TotalCount 50 -ErrorAction SilentlyContinue | ForEach-Object { & $dayOf $_ } | Select-Object -First 1
         # El año se deduce hacia atrás, desde la última escritura de cada archivo. Con el archivo abierto, Windows puede dar una
         # escritura anterior a la última línea: se admite medio año más, sin pasar de hoy
@@ -9191,43 +9620,45 @@ function Test-DnsSiteHygiene {
         $periodText = if ($firstDay -and $lastDay) { " (primera anotación, del $firstDay; última, del $($lastDay.ToString('dd/MM/yyyy')). El archivo no anota el año: se deduce de su fecha)" } else { '' }
         # De la última a la primera, para seguir los cambios de año
         $lineDate = @{}; $before = $null; $currentFile = ''
-        for ($i = $logMatches.Count - 1; $i -ge 0; $i--) {
-            if ($logMatches[$i].Path -ne $currentFile) { $currentFile = $logMatches[$i].Path; $before = $lastDate[$currentFile]; if (-not $before) { $before = Get-Date } }
-            $date = Get-NetlogonLineDate -Line $logMatches[$i].Line -Before $before
+        for ($i = $found.Stamps.Count - 1; $i -ge 0; $i--) {
+            if ($found.StampFiles[$i] -ne $currentFile) { $currentFile = $found.StampFiles[$i]; $before = $lastDate[$currentFile]; if (-not $before) { $before = Get-Date } }
+            $date = Get-NetlogonLineDate -Line $found.Stamps[$i] -Before $before
             if ($date) { $lineDate[$i] = $date; if ($date -lt $before) { $before = $date } }
         }
         $automatic = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList ([StringComparer]::OrdinalIgnoreCase)
         $noSiteEvent = Get-NoSiteEvent
-        $automaticNearEvent = $false
+        # El evento 5807 habla de las horas anteriores a él: solo lo explican las anotaciones de esas fechas
+        $automaticNearEvent = $noSiteEvent.Last -and @($found.AutomaticStamps.Keys | Where-Object { $lineDate[$_] -and $lineDate[$_] -ge $noSiteEvent.Last.AddDays(-1) -and $lineDate[$_] -le $noSiteEvent.Last.AddHours(1) }).Count -gt 0
         $eventText = if ($noSiteEvent.Last) { "Netlogon lo avisó por última vez el $($noSiteEvent.Last.ToString('dd/MM/yyyy HH:mm')) (evento 5807 del registro Sistema)." }
             elseif ($noSiteEvent.Error) { "No se ha podido leer si Netlogon lo sigue avisando (evento 5807 del registro Sistema): $($noSiteEvent.Error)" }
             elseif ($noSiteEvent.Since) { "Netlogon no lo ha avisado en el registro Sistema (evento 5807), que empieza el $($noSiteEvent.Since.ToString('dd/MM/yyyy')).{0}" }
-        for ($i = 0; $i -lt $logMatches.Count; $i++) {
-            $match = $logMatches[$i]
-            $clientName = $match.Matches[0].Groups[1].Value
-            $clientIp = $match.Matches[0].Groups[2].Value
+        foreach ($key in $found.Clients.Keys) {
+            $cut = $key.LastIndexOf('|')
+            $clientName = $key.Substring(0, $cut)
+            $clientIp = $key.Substring($cut + 1)
+            $i = $found.Clients[$key]
             # Direcciones automáticas o de enlace local: no hay subred que darles
-            if ($clientIp -like '169.254.*' -or $clientIp -like 'fe80:*') {
-                [void]$automatic.Add($clientName)
-                # El evento 5807 habla de las horas anteriores a él: solo lo explican las anotaciones de esas fechas
-                if ($noSiteEvent.Last -and $lineDate[$i] -and $lineDate[$i] -ge $noSiteEvent.Last.AddDays(-1) -and $lineDate[$i] -le $noSiteEvent.Last.AddHours(1)) { $automaticNearEvent = $true }
-                continue
-            }
+            if ($clientIp -like '169.254.*' -or $clientIp -like 'fe80:*') { [void]$automatic.Add($clientName); continue }
             # La subred puede haberse dado de alta después: esa red ya está resuelta
             if (-not $subnetByIp.ContainsKey($clientIp)) { $subnetByIp[$clientIp] = Find-AdSubnet -IPAddress $clientIp -Index $subnetIndex }
             $subnet = $subnetByIp[$clientIp]
             if ($subnet -and $subnet.Site) { [void]$solved.Add($clientName); continue }
-            $network = if ($clientIp -match '^(\d+\.\d+\.\d+)\.\d+$') { "$($Matches[1]).0/24" } else { $clientIp }
+            # En IPv6, la /64: con las direcciones temporales, cada equipo tiene varias
+            $network = Get-NetworkPrefix -IPAddress $clientIp -Length $(if ($clientIp -like '*:*') { 64 } else { 24 })
+            if (-not $network) { $network = $clientIp }
             if (-not $noSite.ContainsKey($network)) { $noSite[$network] = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList ([StringComparer]::OrdinalIgnoreCase) }
             [void]$noSite[$network].Add($clientName)
             if ($lineDate[$i] -and (-not $lastSeen[$network] -or $lineDate[$i] -gt $lastSeen[$network])) { $lastSeen[$network] = $lineDate[$i] }
         }
         if ($logErrors) {
-            Write-Status AVISO "no se pudo leer entero netlogon.log: $($logErrors[0].Exception.Message)"
+            Write-Status AVISO "no se pudo leer entero netlogon.log: $logErrors"
         }
         if ($noSite.Count -eq 0) {
             if ($automaticNearEvent -and $solved.Count -eq 0 -and -not $logErrors) {
                 Write-Status INFO "Netlogon avisó el $($noSiteEvent.Last.ToString('dd/MM/yyyy HH:mm')) de equipos que se conectan a este DC desde redes sin subred de AD (evento 5807 del registro Sistema). Los únicos que anota netlogon.log usan direcciones automáticas o de enlace local (169.254.x.x o fe80::), que no llevan subred: $(Join-SpanishList @($automatic | Sort-Object) -Max 5)${periodText}. El aviso puede ser por ellos."
+            }
+            elseif ($noSiteEvent.Last -and $solved.Count -eq 0 -and $singleSite) {
+                Write-Status INFO "Netlogon avisó el $($noSiteEvent.Last.ToString('dd/MM/yyyy HH:mm')) de equipos que se conectan a este DC desde redes sin subred de AD (evento 5807 del registro Sistema). Con un solo sitio no les afecta: todos los equipos son de él."
             }
             elseif ($noSiteEvent.Last -and $solved.Count -eq 0) {
                 Write-Status AVISO "Netlogon avisó el $($noSiteEvent.Last.ToString('dd/MM/yyyy HH:mm')) de equipos que se conectan a este DC desde redes sin subred de AD (evento 5807 del registro Sistema), pero netlogon.log no dice cuáles${periodText}. Si desde entonces no se han dado de alta sus subredes, eligen un DC cualquiera (puede ser el antiguo o uno remoto)."
@@ -9243,7 +9674,8 @@ function Test-DnsSiteHygiene {
             # Un portátil puede haberse conectado desde varias redes: se cuenta una vez
             $total = @($noSite.Values | ForEach-Object { $_ } | ForEach-Object { "$_".ToLowerInvariant() } | Sort-Object -Unique).Count
             $lastNoSite = $lastSeen.Values | Sort-Object | Select-Object -Last 1
-            Write-Status AVISO "$total equipo(s) se han conectado a este DC desde redes que no están en ninguna subred de AD con sitio$(if ($lastNoSite) { ", el último el $($lastNoSite.ToString('dd/MM/yyyy'))" }): eligen un DC cualquiera (puede ser el antiguo o uno remoto)."
+            if ($singleSite) { Write-Status INFO "$total equipo(s) se han conectado a este DC desde redes que no están en ninguna subred de AD con sitio$(if ($lastNoSite) { ", el último el $($lastNoSite.ToString('dd/MM/yyyy'))" }). Con un solo sitio no les afecta (todos los equipos son de él); da de alta sus subredes antes de añadir otro sitio." }
+            else { Write-Status AVISO "$total equipo(s) se han conectado a este DC desde redes que no están en ninguna subred de AD con sitio$(if ($lastNoSite) { ", el último el $($lastNoSite.ToString('dd/MM/yyyy'))" }): eligen un DC cualquiera (puede ser el antiguo o uno remoto)." }
             # El evento lo escribe cada varias horas: con una anotación reciente, que falte no dice nada
             Write-Status INFO "Según netlogon.log${periodText}. $($eventText.Replace('{0}', $(if ($lastNoSite -and $lastNoSite -lt (Get-Date).AddDays(-2)) { ' Puede que ya no ocurra.' })))" -Indent 4
             foreach ($network in @($noSite.Keys | Sort-Object { $noSite[$_].Count } -Descending | Select-Object -First 10)) {
@@ -9251,7 +9683,7 @@ function Test-DnsSiteHygiene {
                 Write-Host ("      {0,-18} {1,4} equipo(s), última vez {2}: {3}{4}" -f $network, $noSite[$network].Count, $(if ($lastSeen[$network]) { $lastSeen[$network].ToString('dd/MM/yyyy') } else { 'sin fecha' }), ($names -join ', '), $(if ($noSite[$network].Count -gt 5) { '...' })) -ForegroundColor Yellow
             }
             if ($noSite.Count -gt 10) { Write-Host "      ... y $($noSite.Count - 10) red(es) más." -ForegroundColor Yellow }
-            Write-Status INFO "Crea esas subredes en 'Sitios y servicios de Active Directory' y asígnalas al sitio que les corresponda (New-ADReplicationSubnet). La /24 es orientativa: usa la máscara real de cada red." -Indent 4
+            if (-not $singleSite) { Write-Status INFO "Crea esas subredes en 'Sitios y servicios de Active Directory' y asígnalas al sitio que les corresponda (New-ADReplicationSubnet). La /24 (o /64 en IPv6) es orientativa: usa la máscara real de cada red." -Indent 4 }
         }
         if ($solved.Count -gt 0) {
             Write-Status INFO "otros $($solved.Count) equipo(s) figuran en netlogon.log sin sitio, pero su red ya está dada de alta: no hay nada que hacer." -Indent 4
@@ -9260,7 +9692,7 @@ function Test-DnsSiteHygiene {
 
     # --- Subredes y sitios ---
     if ($null -ne $subnets) { try {
-        $sites = @(Get-ADReplicationSite -Filter * -ErrorAction Stop)
+        if ($sitesError) { throw $sitesError }
         $siteless = @($subnets | Where-Object { -not $_.Site })
         if ($siteless.Count -gt 0) {
             Write-Status AVISO "subredes sin sitio asignado: $(Join-SpanishList @($siteless | ForEach-Object { $_.Name }))."
@@ -9270,8 +9702,27 @@ function Test-DnsSiteHygiene {
             else { Write-Status AVISO "no hay ninguna subred definida en AD, y hay $($sites.Count) sitios: los equipos no saben a cuál pertenecen y usan un DC cualquiera. Crea las subredes y asígnalas a su sitio." }
         }
         else {
-            $located = @($AllDcs | Where-Object { $_.IPv4Address })
-            $unlocated = @($AllDcs | Where-Object { -not $_.IPv4Address } | ForEach-Object { $_.HostName })
+            # Para el propio DC, Windows da cualquiera de sus direcciones locales, también la de una tarjeta sin DHCP (169.254) o de
+            # almacenamiento. Si tiene varias, vale la que está registrada en DNS, que es por la que lo localizan; una registrada
+            # que ya no tiene puede ser la de antes de cambiarle la IP
+            $ownName = Get-LocalFqdn
+            $dcPlaces = @($AllDcs | ForEach-Object {
+                $dcItem = $_; $dcIp = "$($dcItem.IPv4Address)"
+                if ("$($dcItem.HostName)" -eq $ownName) {
+                    $candidateIps = @(@($OwnIps) + $dcIp | Where-Object { $_ -and $_ -notlike '169.254.*' } | Select-Object -Unique)
+                    if ($candidateIps.Count -gt 1) {
+                        $registeredIps = @(if ($QueryServer) { (Get-DnsAnswer -Name $ownName -Type A -Server $QueryServer).Records | ForEach-Object { "$($_.IPAddress)" } })
+                        $candidateIps = @($candidateIps | Where-Object { $registeredIps -contains $_ })
+                    }
+                    # Con varias registradas, antes la de su sitio, y después una que esté en alguna subred
+                    $siteIps = @($candidateIps | Where-Object { $subnet = Find-AdSubnet -IPAddress $_ -Index $subnetIndex; $subnet -and "$($subnet.Site)".StartsWith("CN=$($dcItem.Site),", [StringComparison]::OrdinalIgnoreCase) })
+                    $subnetIps = @($candidateIps | Where-Object { Find-AdSubnet -IPAddress $_ -Index $subnetIndex })
+                    $dcIp = "$(@($siteIps + $subnetIps + $candidateIps) | Select-Object -First 1)"
+                }
+                [PSCustomObject]@{ HostName = $dcItem.HostName; Site = $dcItem.Site; IPv4Address = $dcIp }
+            })
+            $located = @($dcPlaces | Where-Object { $_.IPv4Address })
+            $unlocated = @($dcPlaces | Where-Object { -not $_.IPv4Address } | ForEach-Object { $_.HostName })
             $outside = @($located | Where-Object { -not (Find-AdSubnet -IPAddress $_.IPv4Address -Index $subnetIndex) } | ForEach-Object { "$($_.HostName) ($($_.IPv4Address))" })
             # Un DC en la subred de otro sitio: los clientes de esa red usan otros DCs antes que el que tienen al lado
             $misplaced = @($located | ForEach-Object {
@@ -9570,8 +10021,9 @@ function Invoke-TimeResync {
 
 # Resultado de cambiar la configuración, con la fuente que da ya w32tm. La nombra aunque no conteste (un cortafuegos en medio, el
 # servicio parado allí), así que solo es un OK si da la hora
+# Con -LinesBefore, cuántas líneas tenía la sección del resumen antes del cambio (sin él, todas).
 function Write-AppliedTimeSource {
-    param([Parameter(Mandatory)][string]$Source)
+    param([Parameter(Mandatory)][string]$Source, [int]$LinesBefore = -1)
     $sourceHost = ($Source -split '[,\s]')[0]
     $check = Get-NtpOffset -Computer $sourceHost
     if ($null -ne $check.Offset -and (Get-TimeOffsetLevel -Offset $check.Offset) -ne 'OK') {
@@ -9579,8 +10031,23 @@ function Write-AppliedTimeSource {
         Write-Status AVISO "configuración aplicada, y la fuente es '$Source', pero este DC tiene aún un desfase de $($check.Text) con ella. $(if ($jumpText) { $jumpText } else { 'Puede tardar unos minutos en corregirse: repite esta opción para confirmarlo.' })"
         return
     }
-    if ($null -ne $check.Offset) { Write-Status OK "configuración aplicada: ahora toma la hora de '$Source'."; return }
-    Write-Status AVISO "configuración aplicada, y la fuente es '$Source', pero no da la hora ($($check.Reason)): mientras siga así, este DC mantiene la hora por su cuenta. Comprueba que se permite la salida por UDP 123 hasta él y repite esta opción."
+    if ($null -ne $check.Offset) {
+        Write-Status OK "configuración aplicada: ahora toma la hora de '$Source'."
+        # En el resumen, lo que se avisó de este DC antes de cambiarlo ya no es así. Sigue en pie lo del anfitrión y lo de otros DCs
+        $section = if ($script:SessionCaptureKey) { $script:SessionSections[$script:SessionCaptureKey] }
+        if ($section) {
+            $count = if ($LinesBefore -ge 0) { [Math]::Min($LinesBefore, $section.Lines.Count) } else { $section.Lines.Count }
+            for ($i = 0; $i -lt $count; $i++) {
+                $line = $section.Lines[$i]
+                if ($line.Level -notin 'AVISO', 'FALLO' -or $line.Text -match 'VMware|VM de Hyper-V|^el (emulador )?PDC \(') { continue }
+                $line.Level = 'INFO'
+                $line.Text = "Antes del cambio: $($line.Text)"
+            }
+            Add-SessionLine -Key $script:SessionCaptureKey -Level OK -Text "Después del cambio toma la hora de '$Source', con un desfase de $($check.Text)."
+        }
+        return
+    }
+    Write-Status AVISO "configuración aplicada, y la fuente es '$Source', pero no da la hora ($($check.Reason)): se deduce que, mientras siga así, este DC mantiene la hora por su cuenta. Comprueba que se permite la salida por UDP 123 hasta él y repite esta opción."
 }
 
 # w32tm /config puede fallar después de haber escrito parte de la configuración: se vuelve a leer y se dice cómo ha quedado
@@ -9704,12 +10171,18 @@ function Set-NtpConfigurationTask {
         Write-Host ""
         $toolbox = Join-Path $env:ProgramFiles 'VMware\VMware Tools\VMwareToolboxCmd.exe'
         if (Test-Path -Path $toolbox) {
-            $vmwareSync = ([string](& $toolbox timesync status 2>&1 | Select-Object -First 1)).Trim()
-            Write-Log INFO "VMware Tools, sincronización periódica de hora: '$vmwareSync'."
-            if ($vmwareSync -notmatch '^(Enabled|Disabled)') {
-                Write-Status AVISO "no se ha podido leer si VMware Tools sincroniza la hora (respuesta: '$vmwareSync')."
+            # La respuesta sale en el idioma de Windows: fuera del inglés vale el código de salida (0, activada; 69, desactivada). Hay
+            # que leerla entera: cortada con Select-Object -First 1, el código no es el suyo
+            $global:LASTEXITCODE = $null
+            $vmwareOut = @(& $toolbox timesync status 2>&1)
+            $vmwareCode = $LASTEXITCODE
+            $vmwareSync = "$($vmwareOut | Select-Object -First 1)".Trim()
+            Write-Log INFO "VMware Tools, sincronización periódica de hora: '$vmwareSync' (código $vmwareCode)."
+            $vmwareOn = if ($vmwareSync -match '^Enabled') { $true } elseif ($vmwareSync -match '^Disabled') { $false } elseif ($vmwareCode -eq 0) { $true } elseif ($vmwareCode -eq 69) { $false } else { $null }
+            if ($null -eq $vmwareOn) {
+                Write-Status AVISO "no se ha podido leer si VMware Tools sincroniza la hora (respuesta: '$vmwareSync', código $vmwareCode)."
             }
-            elseif ($vmwareSync -match '^Enabled') {
+            elseif ($vmwareOn) {
                 Write-Status AVISO "este DC es una VM de VMware con la sincronización periódica de hora de VMware Tools activada: el host puede sobrescribir la hora. Desactívala con: `"$toolbox`" timesync disable"
             }
             else {
@@ -9782,7 +10255,7 @@ function Set-NtpConfigurationTask {
             else {
                 $sourceNtp = Get-NtpOffset -Computer $sourceHost
                 if ($null -eq $sourceNtp.Offset) {
-                    Write-Status AVISO "la fuente configurada es '$sourceHost', que está encendido pero no da la hora: este DC mantiene la hora por su cuenta. Comprueba en él el servicio Hora de Windows y que se permita el puerto UDP 123."
+                    Write-Status AVISO "la fuente configurada es '$sourceHost', que está encendido pero no da la hora ($($sourceNtp.Reason)): se deduce que este DC la mantiene por su cuenta. Comprueba en él el servicio Hora de Windows y que se permita el puerto UDP 123."
                     Write-Status INFO "Para que busque otro DC: w32tm /resync /rediscover." -Indent 4
                 }
                 elseif ($sourceIsParent -and (Get-TimeOffsetLevel -Offset $sourceNtp.Offset) -ne 'OK') {
@@ -9807,7 +10280,7 @@ function Set-NtpConfigurationTask {
                 & $checkPdcSource
             }
             elseif ($pdcUp) {
-                Write-Status AVISO "la fuente configurada es el emulador PDC ($pdc), que está encendido pero no da la hora: este DC la mantiene por su cuenta."
+                Write-Status AVISO "la fuente configurada es el emulador PDC ($pdc), que está encendido pero no da la hora ($($ntp.Reason)): se deduce que este DC la mantiene por su cuenta."
                 Write-Status INFO "Comprueba en el PDC que el servicio Hora de Windows (w32time) está en marcha y que se permite el puerto UDP 123." -Indent 4
             }
             else {
@@ -9884,7 +10357,7 @@ function Set-NtpConfigurationTask {
 
         if (-not $pdcUp -and $pdcMeasured) { Write-Log INFO 'El desfase con el PDC ya se ha dado con la fuente de hora.' }
         elseif (-not $pdcUp) {
-            Write-Status INFO "No se mide el desfase: el PDC ($pdc) no responde$pdcReason."
+            Write-Status INFO "No se mide el desfase: el PDC ($pdc) no responde$pdcReason." -Unread
         }
         else { Write-TimeOffset -Ntp $ntp -Target "el PDC ($pdc)" }
         # El NTP externo es cosa del PDC del dominio raíz; el de un dominio secundario sigue la jerarquía
@@ -9921,7 +10394,7 @@ function Set-NtpConfigurationTask {
                 Write-TimeOffset -Ntp $ntp -Target $sourceHost
             }
             else {
-                Write-Status AVISO "es el emulador PDC de un dominio secundario y su fuente es un DC del dominio superior ('$sourceHost'), que está encendido pero no da la hora ($($ntp.Reason)): este DC la mantiene por su cuenta."
+                Write-Status AVISO "es el emulador PDC de un dominio secundario y su fuente es un DC del dominio superior ('$sourceHost'), que está encendido pero no da la hora ($($ntp.Reason)): se deduce que este DC la mantiene por su cuenta."
                 Write-Status INFO "Comprueba en $sourceHost que el servicio Hora de Windows (w32time) está en marcha y que se permite el puerto UDP 123. Para que busque otro DC: w32tm /resync /rediscover." -Indent 4
             }
         }
@@ -10015,6 +10488,7 @@ function Set-NtpConfigurationTask {
         Write-Status INFO $clientAdvice
         return
     }
+    $linesBefore = [int]$script:SessionSections['NTP'].Lines.Count
     if (-not (Read-YesNo "¿Configurar servidores NTP externos en el PDC?")) {
         Write-Log INFO "El operador decidió no configurar servidores NTP externos en el PDC."
         return
@@ -10033,9 +10507,12 @@ function Set-NtpConfigurationTask {
         }
         $peers = @($peerInput -split '[\s;]+|,(?!0x)' | Where-Object { $_ } | ForEach-Object { $_ -replace ',0x[0-9a-fA-F]+$', '' })
         $badPeers = @($peers | Where-Object { $_ -notmatch $peerPattern })
-        if ($peers.Count -eq 0) { Write-Status AVISO 'no has escrito ningún servidor.' -Indent 4 }
-        if ($badPeers.Count -gt 0) {
-            Write-Status AVISO "no es un nombre ni una dirección IP: $($badPeers -join ', '). Escribe solo nombres o direcciones, separados por espacios." -Indent 4
+        # Lo que se teclea mal no va al resumen: se vuelve a pedir
+        $typedProblem = if ($peers.Count -eq 0) { 'no has escrito ningún servidor.' }
+                        elseif ($badPeers.Count -gt 0) { "no es un nombre ni una dirección IP: $($badPeers -join ', '). Escribe solo nombres o direcciones, separados por espacios." }
+        if ($typedProblem) {
+            Write-Host "    AVISO: $typedProblem" -ForegroundColor Yellow
+            Write-Log INFO "Servidores NTP, respuesta no válida: $typedProblem"
         }
     } while ($badPeers.Count -gt 0 -or $peers.Count -eq 0)
     Write-Log INFO "Servidores NTP elegidos: $($peers -join ', ')"
@@ -10086,7 +10563,7 @@ function Set-NtpConfigurationTask {
     $newSource = Wait-TimeSource -Condition $isPeer
     Write-Log INFO "Fuente horaria tras configurar el NTP externo: '$newSource'."
     Add-SessionChange "Hora: NTP externo configurado en el emulador PDC ($($peers -join ', ')); fuente después del cambio: '$newSource'."
-    if (& $isPeer $newSource) { Write-AppliedTimeSource -Source $newSource }
+    if (& $isPeer $newSource) { Write-AppliedTimeSource -Source $newSource -LinesBefore $linesBefore }
     else {
         Write-Status AVISO "configuración aplicada, pero la fuente aún es '$newSource'. La primera sincronización puede tardar unos minutos: repite esta opción para confirmarlo."
         if ($newSource -match 'VM IC Time') { Write-Status INFO "Si no cambia, la hora la sigue dando el anfitrión de Hyper-V. $script:VmicFixText." -Indent 4 }
@@ -10098,6 +10575,44 @@ function Set-NtpConfigurationTask {
 # ============================================================
 # Tarea 8: revisión de seguridad de Active Directory (solo lectura)
 # ============================================================
+# Quién tiene en este DC el derecho 'Agregar estaciones de trabajo al dominio' (SeMachineAccountPrivilege): sin él, un usuario
+# normal no puede gastar la cuota ms-DS-MachineAccountQuota. Lo da secedit, el derecho que Windows aplica ahora, venga de la
+# GPO que venga. Error: por qué no se ha podido leer. Everyone: lo tiene cualquier usuario del dominio. Others: los titulares que
+# no son los administradores de siempre; de un grupo propio no se sabe aquí quién está dentro.
+function Get-MachineAccountRight {
+    $result = [PSCustomObject]@{ Error = $null; Everyone = $false; Names = @(); Others = @() }
+    $file = Join-Path $env:TEMP ('ConfigNuevoDC_secedit_' + [guid]::NewGuid().ToString('N') + '.inf')
+    try {
+        $null = & secedit.exe /export /areas USER_RIGHTS /cfg $file /quiet 2>&1
+        $exitCode = $LASTEXITCODE
+        if (-not (Test-Path -LiteralPath $file)) { throw "secedit no ha escrito nada (código $exitCode)" }
+        $lines = @(Get-Content -LiteralPath $file -ErrorAction Stop)
+        # Un derecho que no tiene nadie no sale: solo vale si han salido los demás
+        if (@($lines | Where-Object { $_ -match '^\s*Se\w+\s*=' }).Count -eq 0) { throw "secedit no ha devuelto ningún derecho (código $exitCode)" }
+        $line = @($lines | Where-Object { $_ -match '^\s*SeMachineAccountPrivilege\s*=' }) | Select-Object -First 1
+        $unknown = @()
+        if ($line) {
+            $others = @()
+            $result.Names = @(foreach ($entry in @(($line -split '=', 2)[1] -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
+                $sid = $entry.TrimStart('*')
+                # Por si alguna viene con su nombre y no con su SID
+                if ($entry -notlike '`**') { try { $sid = (New-Object System.Security.Principal.NTAccount -ArgumentList $entry).Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { $unknown += $entry } }
+                # Todos, Red, Usuarios autenticados, Usuarios, Acceso compatible con versiones anteriores a Windows 2000 y Usuarios y Equipos del dominio
+                if ($sid -match '^(S-1-1-0|S-1-5-2|S-1-5-11|S-1-5-32-545|S-1-5-32-554|S-1-5-21-[\d-]+-(513|515))$') { $result.Everyone = $true }
+                $holder = if ($entry -like '`**') { try { (New-Object System.Security.Principal.SecurityIdentifier -ArgumentList $sid).Translate([System.Security.Principal.NTAccount]).Value } catch { $sid } } else { $entry }
+                # Administradores, Admins. del dominio, Administradores de empresas, la cuenta Administrador integrada y el sistema
+                if ($sid -notmatch '^(S-1-5-32-544|S-1-5-21-[\d-]+-(500|512|519)|S-1-5-18)$') { $others += $holder }
+                $holder
+            })
+            $result.Others = $others
+            if ($unknown.Count -gt 0) { throw "no se sabe a quién corresponde $(Join-SpanishList $unknown)" }
+        }
+    }
+    catch { $result.Error = $_.Exception.Message; Write-Log INFO "No se ha podido leer SeMachineAccountPrivilege: $($_.Exception.Message)" }
+    finally { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
+    return $result
+}
+
 function Test-ADSecurityPosture {
     Write-Host ""
     Write-Host "=== Seguridad de Active Directory (solo lectura: no se realiza ningún cambio) ===" -ForegroundColor Cyan
@@ -10514,20 +11029,27 @@ function Test-ADSecurityPosture {
 
     # Una fecha futura no dice cuántos días tiene la contraseña ni si la cuenta se usa
     $futureText = { param($Date) "Fecha futura ($($Date.ToString('dd/MM/yyyy HH:mm'))): el reloj iba adelantado o va atrasado el de este DC, y no se sabe de cuándo es" }
-    $krbtgt = $users | Where-Object { $_.SID.Value -eq "$sid-502" }
-    if ($krbtgt -and $krbtgt.PasswordLastSet) {
-        $krbtgtDate = $krbtgt.PasswordLastSet
-        $krbtgtNote = ''
-        $krbtgtUnconfirmed = $false
+    # Cuándo se cambió de verdad la contraseña de una cuenta, y si no se ha podido confirmar en los metadatos de replicación
+    $realDate = {
+        param($Account)
+        $found = [PSCustomObject]@{ Date = $Account.PasswordLastSet; Note = ''; Unconfirmed = $false }
         try {
-            $krbtgtDate = Get-RealPasswordDate -PasswordLastSet $krbtgtDate -Metadata (Get-PasswordMetadata -DistinguishedName $krbtgt.DistinguishedName -Server (Get-AesReadServer))
-            if ($krbtgtDate -lt $krbtgt.PasswordLastSet) { $krbtgtNote = "; su cuenta muestra una fecha posterior, $($krbtgt.PasswordLastSet.ToString('dd/MM/yyyy HH:mm')), pero según los metadatos de replicación ese día no se cambió" }
+            $found.Date = Get-RealPasswordDate -PasswordLastSet $found.Date -Metadata (Get-PasswordMetadata -DistinguishedName $Account.DistinguishedName -Server (Get-AesReadServer))
+            if ($found.Date -lt $Account.PasswordLastSet) { $found.Note = "; su cuenta muestra una fecha posterior, $($Account.PasswordLastSet.ToString('dd/MM/yyyy HH:mm')), pero según los metadatos de replicación ese día no se cambió" }
         }
         catch {
-            $krbtgtNote = '; es la fecha de su cuenta, que se puede renovar sin cambiar la contraseña, y no se ha podido confirmar en los metadatos de replicación'
-            $krbtgtUnconfirmed = $true
-            Write-Log INFO "No se pudo leer en los metadatos de replicación cuándo se cambió la contraseña de krbtgt: $($_.Exception.Message)"
+            $found.Note = '; es la fecha de su cuenta, que se puede renovar sin cambiar la contraseña, y no se ha podido confirmar en los metadatos de replicación'
+            $found.Unconfirmed = $true
+            Write-Log INFO "No se pudo leer en los metadatos de replicación cuándo se cambió la contraseña de $($Account.SamAccountName): $($_.Exception.Message)"
         }
+        $found
+    }
+    $krbtgt = $users | Where-Object { $_.SID.Value -eq "$sid-502" }
+    if ($krbtgt -and $krbtgt.PasswordLastSet) {
+        $krbtgtReal = & $realDate $krbtgt
+        $krbtgtDate = $krbtgtReal.Date
+        $krbtgtNote = $krbtgtReal.Note
+        $krbtgtUnconfirmed = $krbtgtReal.Unconfirmed
         $krbtgtAge = [int]($now - $krbtgtDate).TotalDays
         $krbtgtFuture = Test-FutureDate $krbtgtDate
         # Antes de pedir que se cambie, si ya se ha cambiado en otro DC
@@ -10535,7 +11057,7 @@ function Test-ADSecurityPosture {
         $krbtgtUnread = Get-KrbtgtUnreadText $krbtgtChange
         Add-Finding 'Cuentas' $(if ($krbtgtFuture -or $krbtgtAge -gt 180) { 'AVISO' } elseif ($krbtgtUnconfirmed) { 'INFO' } else { 'OK' }) 'Antigüedad de la contraseña de krbtgt' `
             $(if ($krbtgtFuture) { & $futureText $krbtgtDate } elseif ($krbtgtChange -and $krbtgtChange.Where) { "$krbtgtAge días en este DC, pero se cambió el $($krbtgtChange.Time.ToString('dd/MM/yyyy HH:mm')) en $($krbtgtChange.Where) y el cambio aún no ha llegado" } else { "$krbtgtAge días (último cambio: $($krbtgtDate.ToString('dd/MM/yyyy HH:mm'))$krbtgtNote)" }) `
-            "$(if ($krbtgtChange -and $krbtgtChange.Where) { 'Comprobar la replicación de este DC (opción 1) antes de volver a cambiarla. ' })$(if ($krbtgtUnread) { "$krbtgtUnread. " })Cambiarla al menos cada 180 días, dos veces seguidas con al menos $((Get-KrbtgtWait).Hours) horas entre cambios$((Get-KrbtgtWait).Note)." `
+            "$(if ($krbtgtChange -and $krbtgtChange.Where) { 'Comprobar la replicación de este DC (opción 1) antes de volver a cambiarla. ' })$(if ($krbtgtChange -and @($krbtgtChange.Behind).Count -gt 0) { "Comprobar antes la replicación de $(Join-SpanishList $krbtgtChange.Behind -Max 5): el último cambio aún no ha llegado allí. " })$(if ($krbtgtUnread) { "$krbtgtUnread. " })Cambiarla al menos cada 180 días, dos veces: la segunda, al menos $((Get-KrbtgtWait).Hours) horas$((Get-KrbtgtWait).Note) después de que la primera haya llegado a todos los DCs." `
             'Con el hash de krbtgt se pueden forjar tickets Kerberos válidos para cualquier cuenta (Golden Ticket) mientras no se cambie.' `
             $refs.Krbtgt
     }
@@ -10555,13 +11077,13 @@ function Test-ADSecurityPosture {
             default { "Sin comprobar: $($aes.Krbtgt.Reason)" }
         }
         # El registro es solo de este DC: si no replica, tampoco le llegará la contraseña nueva
-        $krbtgtAesFix = "Restablecer su contraseña una vez en un DC con Windows Server 2008 o posterior y esperar a que replique; no repetirlo antes de $((Get-KrbtgtWait).Hours) horas$((Get-KrbtgtWait).Note). Procedimiento en el enlace."
+        $krbtgtAesFix = "Restablecer su contraseña una vez en un DC con Windows Server 2008 o posterior y esperar a que replique; no repetirlo antes de $((Get-KrbtgtWait).Hours) horas$((Get-KrbtgtWait).Note), contadas desde que haya llegado a todos los DCs. Procedimiento en el enlace."
         if ($aes.Krbtgt.NeedsLevel) { $krbtgtAesFix = "Subir antes el nivel funcional del dominio a Windows Server 2008 o superior (no se puede volver al de 2003: comprobar antes que la replicación funciona). Con el nivel actual el KDC no usa claves AES, y al subirlo desde 2003 Windows restablece krbtgt sola. Si después sigue saliendo: restablecer$($krbtgtAesFix.Substring(11))" }
         else { $krbtgtAesFix = "Comprobar antes que este DC replica bien (opción 1): si no, puede que solo le falte recibir la última contraseña. La opción 11 lo compara con los demás DCs. Si replica bien: restablecer$($krbtgtAesFix.Substring(11))" }
         $krbtgtChange = if ($aes.Krbtgt.State -in 'No', 'Doubt') { if ($krbtgtChange) { $krbtgtChange } else { Get-KrbtgtLastChange -PasswordLastSet $aes.Krbtgt.PasswordLastSet } } else { $null }
         $krbtgtUnread = Get-KrbtgtUnreadText $krbtgtChange
         if ($krbtgtUnread) { $krbtgtAesFix = "$krbtgtUnread. $krbtgtAesFix" }
-        $krbtgtRecentText = if ($krbtgtChange) { Get-KrbtgtRecentChangeText $krbtgtChange.Time $krbtgtChange.Where }
+        $krbtgtRecentText = if ($krbtgtChange) { Get-KrbtgtRecentChangeText $krbtgtChange.Time $krbtgtChange.Where $krbtgtChange }
         if ($krbtgtRecentText) { $krbtgtAesFix = "$krbtgtRecentText. Espera a que replique y repite la comprobación; lo que sigue, solo si $(Get-KrbtgtWaitText $krbtgtChange) sigue saliendo. $krbtgtAesFix" }
         # Sin haberlo podido comprobar, no se aconseja tocar krbtgt
         if ($aes.Krbtgt.State -notin 'Yes', 'No', 'Doubt') { $krbtgtAesFix = 'Repetir la comprobación con otra cuenta de administración o en otro DC. No restablecer la contraseña de krbtgt mientras no se sepa si le faltan las claves.' }
@@ -10621,10 +11143,12 @@ function Test-ADSecurityPosture {
 
     $builtinAdmin = $users | Where-Object { $_.SID.Value -eq "$sid-500" }
     if ($builtinAdmin -and $builtinAdmin.PasswordLastSet) {
-        $adminAge = [int]($now - $builtinAdmin.PasswordLastSet).TotalDays
-        $adminFuture = Test-FutureDate $builtinAdmin.PasswordLastSet
-        Add-Finding 'Cuentas' $(if ($adminFuture -or $adminAge -gt 180) { 'AVISO' } else { 'OK' }) "Contraseña del Administrador integrado ($($builtinAdmin.SamAccountName))" `
-            "$(if ($adminFuture) { & $futureText $builtinAdmin.PasswordLastSet } else { "$adminAge días" }) (cuenta $(if ($builtinAdmin.Enabled) { 'habilitada' } else { 'deshabilitada' }))" `
+        # Como con krbtgt: marcar y desmarcar que la cambie en el próximo inicio de sesión renueva la fecha de la cuenta y no la contraseña
+        $adminReal = & $realDate $builtinAdmin
+        $adminAge = [int]($now - $adminReal.Date).TotalDays
+        $adminFuture = Test-FutureDate $adminReal.Date
+        Add-Finding 'Cuentas' $(if ($adminFuture -or $adminAge -gt 180) { 'AVISO' } elseif ($adminReal.Unconfirmed) { 'INFO' } else { 'OK' }) "Contraseña del Administrador integrado ($($builtinAdmin.SamAccountName))" `
+            "$(if ($adminFuture) { & $futureText $adminReal.Date } else { "$adminAge días" }) (cuenta $(if ($builtinAdmin.Enabled) { 'habilitada' } else { 'deshabilitada' })$($adminReal.Note))" `
             'Cambiarla al menos cada 180 días y usar cuentas nominativas para la administración diaria.' `
             'Es el objetivo más atacado: siempre existe, no se bloquea por intentos fallidos y suele tener una contraseña antigua.' `
             $refs.BuiltinAdmin
@@ -10762,7 +11286,8 @@ function Test-ADSecurityPosture {
 
     $maqCheck = 'Equipos que puede unir al dominio un usuario normal (ms-DS-MachineAccountQuota)'
     $maqRecommended = '0, delegando la creación de equipos solo a un grupo concreto sobre una OU.'
-    $maqRisk = 'Cualquier usuario puede crear cuentas de equipo, que se usan como pieza en ataques de escalada (delegación basada en recursos, relay Kerberos/NTLM).'
+    $maqUse = 'crear cuentas de equipo, que se usan como pieza en ataques de escalada (delegación basada en recursos, relay Kerberos/NTLM).'
+    $maqRisk = "Con los valores de fábrica, cualquier usuario puede $maqUse"
     $maq = $null
     $maqError = $null
     try {
@@ -10776,8 +11301,15 @@ function Test-ADSecurityPosture {
         $maqActual = if ($maqError) { "Información no accesible ($maqError)" } else { 'Información no accesible (el atributo no tiene valor)' }
         Add-Finding 'Directivas del dominio' 'AVISO' $maqCheck $maqActual $maqRecommended $maqRisk $refs.Maq
     }
+    elseif ($maq -le 0) { Add-Finding 'Directivas del dominio' 'OK' $maqCheck "$maq" $maqRecommended $maqRisk $refs.Maq }
     else {
-        Add-Finding 'Directivas del dominio' $(if ($maq -gt 0) { 'AVISO' } else { 'OK' }) $maqCheck "$maq" $maqRecommended $maqRisk $refs.Maq
+        # La cuota solo la puede usar quien tenga además el derecho de unir equipos
+        $right = Get-MachineAccountRight
+        $rightName = "el derecho 'Agregar estaciones de trabajo al dominio' (SeMachineAccountPrivilege)"
+        if ($right.Error) { Add-Finding 'Directivas del dominio' 'AVISO' $maqCheck "$maq; no se ha podido leer quién tiene $rightName, que también hace falta ($($right.Error))" $maqRecommended $maqRisk $refs.Maq }
+        elseif ($right.Everyone) { Add-Finding 'Directivas del dominio' 'AVISO' $maqCheck "$maq, y $rightName lo tiene en este DC: $(Join-SpanishList $right.Names)" $maqRecommended "Cualquier usuario puede $maqUse" $refs.Maq }
+        elseif ($right.Others.Count -gt 0) { Add-Finding 'Directivas del dominio' 'INFO' $maqCheck "$maq, y $rightName solo lo tiene en este DC: $(Join-SpanishList $right.Names). Comprueba quién está en $(Join-SpanishList $right.Others): son los que pueden usar la cuota" $maqRecommended "Quien tenga ese derecho puede $maqUse" $refs.Maq }
+        else { Add-Finding 'Directivas del dominio' 'OK' $maqCheck "$maq, pero un usuario normal no la puede usar: $rightName $(if ($right.Names.Count -gt 0) { "solo lo tiene en este DC: $(Join-SpanishList $right.Names)" } else { 'no lo tiene nadie en este DC' })" $maqRecommended $maqRisk $refs.Maq }
     }
 
     try {
@@ -10880,8 +11412,9 @@ function Test-ADSecurityPosture {
             # Con los dos roles en el servidor que no responde, solo se ha mirado en este DC
             elseif ($namingState -eq 'Down' -and (-not $forest.SchemaMaster -or $forest.SchemaMaster -eq $forest.DomainNamingMaster)) { $recycleOff = 'No consta habilitada' }
         }
+        $forestLevel = if (-not $recycleEnabled) { Get-ForestFunctionalLevel -Forest $forest }
         Add-Finding 'Directivas del dominio' $(if ($recycleEnabled) { 'OK' } else { 'AVISO' }) 'Papelera de reciclaje de AD' `
-            "$(if ($recycleEnabled) { 'Habilitada' } else { $recycleOff })$recycleNote" "Habilitada (opción 3 del menú$(if (-not $recycleEnabled -and [int]$forest.ForestMode -lt 4) { '; necesita antes el nivel funcional del bosque Windows Server 2008 R2 o superior' }))." `
+            "$(if ($recycleEnabled) { 'Habilitada' } else { $recycleOff })$recycleNote" "Habilitada (opción 3 del menú$(if ($null -ne $forestLevel -and $forestLevel -lt 4) { '; necesita antes el nivel funcional del bosque Windows Server 2008 R2 o superior' }))." `
             'Sin ella, recuperar un objeto borrado por error o por un atacante exige una restauración autoritativa desde copia.' $refs.RecycleBin
     }
     catch { Add-UnreadFinding 'Directivas del dominio' 'Papelera de reciclaje de AD' $_.Exception.Message $refs.RecycleBin }
@@ -11092,6 +11625,20 @@ function Test-ADBackupStatus {
     }
     # Por su NTDS Settings: en otro dominio del bosque puede haber un DC con el mismo nombre corto
     $localDsa = try { "$((Get-ADRootDSE -Server $localFqdn -ErrorAction Stop).dsServiceName)" } catch { '' }
+    # El registro sobrevive a una retirada: una copia de antes de promoverlo por última vez no es de la base de datos de ahora
+    $ownBefore = $null
+    $promotedOn = $null
+    $promotedUnread = $null
+    if ($own.Date -and -not (Test-FutureDate $own.Date)) {
+        $promotedError = 'AD no ha devuelto la fecha'
+        try {
+            if (-not $localDsa) { throw 'no se ha podido leer cuál es su objeto NTDS Settings' }
+            $promotedOn = (Get-ADObject -Identity $localDsa -Server $localFqdn -Properties whenCreated -ErrorAction Stop).whenCreated
+        }
+        catch { $promotedError = $_.Exception.Message }
+        if (-not $promotedOn) { $promotedUnread = "no se ha podido leer cuándo se promovió este DC ($promotedError): la copia de su registro, del $($own.Date.ToString('dd/MM/yyyy HH:mm')), podría ser de antes y no servir." }
+        elseif ($own.Date -lt $promotedOn) { $ownBefore = $own.Date; $own.Date = $null }
+    }
     foreach ($nc in $rootDse.namingContexts) {
         try {
             # objectClass lo tienen todos los objetos: si no viene ni ese, es que no se han podido leer (sin permisos no da error)
@@ -11173,9 +11720,15 @@ function Test-ADBackupStatus {
         Write-Status $(if ($ownRecent) { 'OK' } elseif ($isRodc) { 'INFO' } else { 'AVISO' }) "la última es del $($own.Date.ToString('dd/MM/yyyy HH:mm')) (hace $(Format-Age ((Get-Date) - $own.Date)))."
     }
     elseif ($own.Error) { Write-Status AVISO "no se pudo leer el registro: $($own.Error)" }
+    elseif ($ownBefore) { Write-Status $(if ($isRodc) { 'INFO' } else { 'AVISO' }) "no consta ninguna desde que se promovió este DC ($($promotedOn.ToString('dd/MM/yyyy HH:mm'))). La última de su registro, del $($ownBefore.ToString('dd/MM/yyyy HH:mm')), es de antes: no es de su base de datos de AD actual." }
     else {
         $sinceText = if ($own.Since) { ", que guarda eventos desde el $($own.Since.ToString('dd/MM/yyyy'))" } else { '' }
         Write-Status $(if ($isRodc) { 'INFO' } else { 'AVISO' }) "no consta ninguna copia en el registro de este DC$sinceText."
+    }
+    # Si AD ya dice que la última la hizo este DC, no hace falta
+    if ($promotedUnread -and -not $localMade) {
+        $backupUnread = $true
+        Write-Status INFO $promotedUnread -Unread
     }
     Write-Status INFO "Cuenta como copia cualquiera que use VSS, también un punto de control de producción de Hyper-V: confirma en el programa de copias que la copia existe y se puede restaurar."
 
@@ -11184,14 +11737,14 @@ function Test-ADBackupStatus {
     $ownMissing = -not $isRodc -and -not $ownRecent -and $otherOrigins.Count -gt 0
     if (-not $backupProblems -and $ownMissing) {
         $whereText = if ($originNames.Count -gt 0) { "se hizo en $(Join-SpanishList $originNames)" } else { 'no consta en qué DC se hizo' }
-        Write-Status AVISO "$(if ($partitionUnread) { 'las particiones que se han podido leer tienen' } else { 'el dominio tiene' }) una copia de los últimos 7 días, pero $whereText y este DC no tiene constancia de una propia. Si ese DC se va a retirar, el dominio se quedaría sin copias: añade este al trabajo."
+        Write-Status AVISO "$(if ($partitionUnread) { 'las particiones que se han podido leer tienen' } else { 'el dominio tiene' }) una copia de los últimos 7 días, pero $whereText y este DC no tiene constancia de una propia. Si ese DC se va a retirar, el dominio podría quedarse sin copias (AD solo guarda la última: no se sabe si se copia algún otro): añade este al trabajo."
     }
     if ($backupProblems -or $ownMissing) {
         Write-Status AVISO "haz una copia de $(if ($isRodc) { 'un DC escribible del dominio' } else { 'este DC' }) con Veeam, con 'Application-aware processing' activado en el trabajo."
-        Write-Host "    - El trabajo necesita credenciales de invitado con permisos de administrador del dominio (o PowerShell Direct en Hyper-V)"
-        Write-Host "      para que Veeam use VSS dentro del DC."
-        Write-Host "    - Sin Application-aware processing la copia no es coherente para AD y no queda registrada aquí. Si ya hay un trabajo"
-        Write-Host "      de Veeam y esta comprobación no ve la copia, revisa esa opción y los avisos de VSS del trabajo."
+        Write-Host "    - El trabajo necesita credenciales de invitado con permisos de administrador del dominio, también si entra por PowerShell"
+        Write-Host "      Direct (Hyper-V), para que Veeam use VSS dentro del DC."
+        Write-Host "    - Sin Application-aware processing la copia puede no ser coherente para AD ni quedar registrada aquí. Si ya hay un"
+        Write-Host "      trabajo de Veeam y esta comprobación no ve la copia, revisa esa opción y los avisos de VSS del trabajo."
         Write-Host "    - Programa la copia al menos una vez al día$(if ($null -ne $backupDays) { ": una copia de más de $backupDays días no se puede restaurar" })."
     }
     elseif ($backupUnread) { Write-Status INFO "no se puede decir si todas las particiones tienen una copia reciente que sirva: falta lo que no se ha podido leer (arriba)." -Unread }
@@ -11199,7 +11752,7 @@ function Test-ADBackupStatus {
         $madeText = if (-not $isRodc) { 'en este DC' } elseif ($originNames.Count -gt 0) { "en $(Join-SpanishList $originNames)" } else { 'en otro DC (no consta en cuál)' }
         Write-Status OK "todas las particiones tienen una copia de los últimos 7 días, hecha $madeText."
         if ($isRodc) { Write-Status INFO "si ese DC se va a retirar, añade antes otro DC escribible al trabajo de copia." }
-        Add-SessionLine -Key 'Copia' -Level OK -Text "Todas las particiones tienen una copia de los últimos 7 días, hecha $madeText."
+        Add-SessionLine -Key 'Copia' -Level OK -Text "Todas las particiones tienen una copia de los últimos 7 días, hecha $madeText (cuenta también un punto de control de producción de Hyper-V: confírmala en el programa de copias)."
     }
     Write-Log INFO "Comprobación de la copia de seguridad de AD finalizada."
 }
@@ -11328,11 +11881,13 @@ function Get-SysvolStateText {
 # pueden estar en un dominio así por una actualización in situ): al lanzar dfsrmig se quedan en la primera fase y dejan de
 # compartir SYSVOL. Microsoft lo documenta con 2019 (KB4493934); con 2022 o 2025 se supone lo mismo, y por eso ahí es AVISO y no
 # FALLO (criterio del usuario, 26/12). $DocumentedDcs: los de $ModernDcs que son 2019. $DomainLevel: dfsrmig necesita el nivel 2008; -1 si no se sabe.
-# $UnreadDcs: DCs de los que no se sabe la versión, y que podrían ser de esos.
+# $UnreadDcs: DCs de los que no se sabe la versión, y que podrían ser de esos. $MigratingDcs: los de escritura con Windows Server 2016
+# o anterior, los únicos que pueden hacer la migración; si no se pasa, no se sabe si los hay. Sin ninguno, degradar los demás dejaría el
+# dominio sin DCs: Microsoft manda promover antes uno. Lo describe para la última fase de la migración; con FRS se deduce que es igual.
 $script:RrasDnsUrl = 'https://learn.microsoft.com/troubleshoot/windows-server/networking/name-resolution-connectivity-issues'
 $script:FrsInPlaceUrl = 'https://learn.microsoft.com/troubleshoot/windows-server/networking/sysvol-dfsr-migration-fails-after-in-place-upgrade'
 function Get-FrsMigrationAdvice {
-    param([string[]]$ModernDcs, [string[]]$DocumentedDcs, [string[]]$OldDcs, [int]$DomainLevel = -1, [string[]]$UnreadDcs)
+    param([string[]]$ModernDcs, [string[]]$DocumentedDcs, [string[]]$OldDcs, [int]$DomainLevel = -1, [string[]]$UnreadDcs, [string[]]$MigratingDcs)
     $modern = @($ModernDcs | Where-Object { $_ })
     $unread = @($UnreadDcs | Where-Object { $_ })
     $unreadText = if ($unread.Count -gt 0) { " Antes de lanzar dfsrmig, comprueba la versión de Windows de $(Join-SpanishList $unread), que no se ha podido leer: con un DC Windows Server 2019 o posterior NO hay que lanzarlo ($script:FrsInPlaceUrl)." } else { '' }
@@ -11340,7 +11895,12 @@ function Get-FrsMigrationAdvice {
     $healthText = " Antes de migrar, comprueba en cada DC que FRS replica bien (registro 'File Replication Service' del Visor de eventos)."
     if ($modern.Count -gt 0) {
         $documented = @($DocumentedDcs | Where-Object { $_ }).Count -gt 0
-        return [PSCustomObject]@{ Level = $(if ($documented) { 'FALLO' } else { 'AVISO' }); Text = "SYSVOL se replica con FRS y $(Join-SpanishList $modern) ($(if ($documented) { 'Windows Server 2019 o posterior' } else { 'posterior a Windows Server 2019' })) no lo admite$(if ($modern.Count -gt 1) { 'n' }). NO lances dfsrmig todavía: $(if ($documented) { 'esos DCs dejarían' } elseif ($modern.Count -gt 1) { 'esos DCs podrían dejar' } else { 'ese DC podría dejar' }) de compartir SYSVOL y de atender a los equipos. Degrádalos antes, migra a DFSR con los demás (hace falta al menos un DC con Windows Server 2016 o anterior) y vuelve a promoverlos: $script:FrsInPlaceUrl. Microsoft lo describe con Windows Server 2019; con uno posterior, que tampoco admite FRS, se supone lo mismo." }
+        $migrating = @($MigratingDcs | Where-Object { $_ })
+        $many = $modern.Count -gt 1
+        $planText = if ($migrating.Count -gt 0) { "$(if ($many) { 'Degrádalos' } else { 'Degrádalo' }) antes, migra a DFSR con $(Join-SpanishList $migrating) (Windows Server 2016 o anterior), que $(if ($migrating.Count -gt 1) { 'deben' } else { 'debe' }) tener AD y SYSVOL al día, y vuelve a $(if ($many) { 'promoverlos' } else { 'promoverlo' }): $script:FrsInPlaceUrl.$unreadText" }
+                    elseif ($PSBoundParameters.ContainsKey('MigratingDcs') -and $unread.Count -eq 0) { "Tampoco $(if ($many) { 'los degrades' } else { 'lo degrades' }) todavía: el dominio no tiene ningún DC de escritura con Windows Server 2016 o anterior, y hace falta al menos uno. Promueve antes uno, comprueba que AD y SYSVOL le han llegado completos y, solo entonces, degrada $(Join-SpanishList $modern), migra a DFSR con el nuevo y vuelve a $(if ($many) { 'promoverlos' } else { 'promoverlo' }): $script:FrsInPlaceUrl (opción 2 del artículo)." }
+                    else { "Hace falta al menos un DC de escritura con Windows Server 2016 o anterior$(if ($unread.Count -gt 0) { ", y no se ha podido leer la versión de $(Join-SpanishList $unread)" }): si no lo hay, promueve antes uno. Después, degrada $(if ($many) { 'esos DCs' } else { 'ese DC' }), migra a DFSR con los demás y vuelve a $(if ($many) { 'promoverlos' } else { 'promoverlo' }): $script:FrsInPlaceUrl." }
+        return [PSCustomObject]@{ Level = $(if ($documented) { 'FALLO' } else { 'AVISO' }); Text = "SYSVOL se replica con FRS y $(Join-SpanishList $modern) ($(if ($documented) { 'Windows Server 2019 o posterior' } else { 'posterior a Windows Server 2019' })) no lo admite$(if ($modern.Count -gt 1) { 'n' }). NO lances dfsrmig todavía: $(if ($documented) { 'esos DCs dejarían' } elseif ($modern.Count -gt 1) { 'esos DCs podrían dejar' } else { 'ese DC podría dejar' }) de compartir SYSVOL y de atender a los equipos. $planText Microsoft lo describe con Windows Server 2019; con uno posterior, que tampoco admite FRS, se supone lo mismo." }
     }
     if ($DomainLevel -ge 0 -and $DomainLevel -lt 3) {
         return [PSCustomObject]@{ Level = 'AVISO'; Text = "SYSVOL se replica con FRS, que está obsoleto. Para migrar a DFSR (dfsrmig), el nivel funcional del dominio debe ser Windows Server 2008 o superior (ahora: $(Get-FunctionalLevelName $DomainLevel)): $(if (@($OldDcs | Where-Object { $_ }).Count -gt 0) { "retira antes $(Join-SpanishList @($OldDcs | Where-Object { $_ })) (anterior$(if (@($OldDcs | Where-Object { $_ }).Count -gt 1) { 'es' }) a 2008), sube el nivel y migra después" } else { 'súbelo antes y migra después' }).$healthText$unreadText" }
@@ -11408,7 +11968,7 @@ function Get-SysvolMigrationAdvice {
             $oldDc = 'al menos un DC con Windows Server 2016 o anterior con AD y SYSVOL al día'
             $rest = 'degrada los que tengan 2019 o posterior, migra con los demás y vuelve a promoverlos'
             $fix = if ([int]$State.Global -eq 3) { "La fase Eliminado no se puede deshacer con dfsrmig. Si queda $oldDc, $rest; si no queda ninguno anterior a 2019, sigue la opción 2 del artículo: $script:FrsInPlaceUrl." }
-                   else { "Vuelve atrás (dfsrmig /setglobalstate 0), espera a que esos DCs estén otra vez en Inicio y compartan SYSVOL, comprueba que queda $oldDc, $($rest): $script:FrsInPlaceUrl." }
+                   else { "Vuelve atrás (dfsrmig /setglobalstate 0), espera a que esos DCs estén otra vez en Inicio y compartan SYSVOL, comprueba que queda $oldDc (si no queda ninguno, promueve antes uno), $($rest): $script:FrsInPlaceUrl." }
             if ($proved.Count -gt 0) {
                 $level = 'FALLO'
                 $others = @($State.Pending | Where-Object { @($proved | ForEach-Object { $_.Item.Name }) -notcontains $_.Name } | ForEach-Object { "$($_.Name) ($($_.Text))" })
@@ -11645,7 +12205,8 @@ function Get-CompatibilityNotes {
     if ($Inventory.Sysvol.Method -eq 'FRS') {
         $blockedText = if ($frsBlocked) { " No se pueden promover DCs con Windows Server $(Join-SpanishList $frsBlocked) hasta migrar a DFSR." } else { '' }
         $oldDcs = @($Inventory.Dcs | Where-Object { $_.Domain -eq $Inventory.LocalDomain -and (Get-KnownDcBuild $_) -gt 0 -and (Get-KnownDcBuild $_) -lt 6001 } | ForEach-Object { $_.HostName })
-        $frsAdvice = Get-FrsMigrationAdvice -ModernDcs $modernDcs -DocumentedDcs $documentedDcs -OldDcs $oldDcs -UnreadDcs $unreadDcs -DomainLevel ([int]$localDomain.Level)
+        $migratingDcs = @($Inventory.Dcs | Where-Object { $_.Domain -eq $Inventory.LocalDomain -and -not $_.IsRodc -and (Get-KnownDcBuild $_) -ge 6001 -and (Get-KnownDcBuild $_) -lt 17763 } | ForEach-Object { $_.HostName })
+        $frsAdvice = Get-FrsMigrationAdvice -ModernDcs $modernDcs -DocumentedDcs $documentedDcs -OldDcs $oldDcs -UnreadDcs $unreadDcs -MigratingDcs $migratingDcs -DomainLevel ([int]$localDomain.Level)
         $notes.Add([PSCustomObject]@{ Level = $frsAdvice.Level; Text = "$($frsAdvice.Text)$blockedText" })
     }
     elseif ($Inventory.Sysvol.Method -eq 'Migrando') {
@@ -11811,7 +12372,7 @@ function Test-EnvironmentCompatibility {
             }
         }
         $krbtgtChange = if ($aes.Krbtgt.State -in 'No', 'Doubt') { Get-KrbtgtLastChange -PasswordLastSet $aes.Krbtgt.PasswordLastSet } else { [PSCustomObject]@{ Time = $aes.Krbtgt.PasswordLastSet; Where = ''; Unread = @() } }
-        $krbtgtRecentText = Get-KrbtgtRecentChangeText $krbtgtChange.Time $krbtgtChange.Where
+        $krbtgtRecentText = Get-KrbtgtRecentChangeText $krbtgtChange.Time $krbtgtChange.Where $krbtgtChange
         if ($krbtgtRecentText) { $krbtgtRecentText = " $krbtgtRecentText." }
         $krbtgtUnread = Get-KrbtgtUnreadText $krbtgtChange
         if ($krbtgtUnread) { $krbtgtUnread = " $krbtgtUnread." }
@@ -12189,10 +12750,11 @@ function Get-ExchangeNotes {
 # Tarea 102: dependencias del DC antiguo y comparación con este (solo lectura)
 # ============================================================
 # Patrón para buscar un DC por sus nombres e IPs como palabra suelta: en rutas \\servidor, pero también en servidores NTP o
-# LDAP, scripts con 'ldap://DC1' o 'net time'. No acepta que sea parte de otro nombre (DC1 en DC10 o en DC1.otro.dominio)
+# LDAP, scripts con 'ldap://DC1' o 'net time'. No acepta que sea parte de otro nombre (DC1 en DC10 o en DC1.otro.dominio), ni
+# la clave 'Terminal Server' del Registro, que está en las directivas de Escritorio remoto, para un servidor llamado SERVER
 function Get-ServerWordPattern {
     param([Parameter(Mandatory)][string[]]$Names)
-    return '(?<![\w.-])(' + (@($Names | Where-Object { $_ } | Sort-Object Length -Descending | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')(?![\w-]|\.\w)'
+    return '(?<![\w.-])(?<!Terminal (?=Server(?![\w-])))(' + (@($Names | Where-Object { $_ } | Sort-Object Length -Descending | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')(?![\w-]|\.\w)'
 }
 
 # Archivos de SYSVOL y NETLOGON que contienen $Pattern (expresión regular, sin distinguir mayúsculas): scripts, textos, XML
@@ -12231,6 +12793,25 @@ function Find-SysvolReferences {
         if ($unread -gt 0) { "$unread archivo(s) o carpeta(s) que no se pueden leer" }
     )
     return [PSCustomObject]@{ Paths = @($paths); Skipped = $skipped; Unsupported = $unsupported }
+}
+
+# Un nombre de solo letras (SERVER, DATOS) puede ser una palabra cualquiera. De los archivos encontrados ($Paths), Own: los que
+# lo llevan como servidor (\\nombre, //nombre, nombre:puerto, nombre,0x8, servidor=nombre, ping nombre...), o su nombre completo o
+# su IP; Word: los que solo llevan la palabra suelta
+function Split-ServerReferences {
+    param([Parameter(Mandatory)][string[]]$Roots, [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Paths, [Parameter(Mandatory)][string[]]$Names)
+    $plain = @($Names | Where-Object { $_ -match '^\p{L}+$' } | ForEach-Object { [regex]::Escape($_) })
+    if ($Paths.Count -eq 0 -or $plain.Count -eq 0) { return [PSCustomObject]@{ Own = @($Paths); Word = @() } }
+    $anyPlain = '(' + ($plain -join '|') + ')'
+    # Después de una clave de servidor (Data Source=, "Server"=, full address:s:, -ComputerName) o de una orden de red
+    $before = '(server|servidor|srv|source|address|host|computer|equipo)\w*["''%]*\s*[=:]{1,2}\s*(s:)?["'']?|-(ComputerName|Server)\s+["'']?|\b(ping|tracert|pathping|nslookup)\s+([-/]\S+\s+(\d+\s+)?)*|/manualpeerlist:["''][^"''\r\n]*?(?<![\w.-])'
+    $pattern = "(\\\\|//|$before)$anyPlain(?![\w-]|\.\w)|(?<![\w.-])$anyPlain(:\d|,0x)"
+    $exact = @($Names | Where-Object { $_ -and $_ -notmatch '^\p{L}+$' })
+    if ($exact.Count -gt 0) { $pattern = "$(Get-ServerWordPattern -Names $exact)|$pattern" }
+    $strict = Find-SysvolReferences -Roots $Roots -Pattern $pattern
+    # Si esta vez algo no se ha podido leer, no se aparta nada
+    if ($strict.Skipped) { return [PSCustomObject]@{ Own = @($Paths); Word = @() } }
+    return [PSCustomObject]@{ Own = @($Paths | Where-Object { $strict.Paths -contains $_ }); Word = @($Paths | Where-Object { $strict.Paths -notcontains $_ }) }
 }
 
 # Lo que AD guarda con la ruta de un servidor: software que instalan las GPO, impresoras desplegadas por GPO e impresoras
@@ -12644,9 +13225,11 @@ $script:DcFactsCollector = {
 
     # Impresoras compartidas y recursos compartidos propios
     $facts.SharedPrinters = @()
+    $printersRead = $false
     try {
         if ("$((Get-Service -Name Spooler -ErrorAction Stop).Status)" -eq 'Running') {
             $facts.SharedPrinters = @(Get-Printer -ErrorAction Stop | Where-Object { $_.Shared } | ForEach-Object { "$($_.ShareName)" })
+            $printersRead = $true
         }
     }
     catch { $errors.Add("impresoras: $($_.Exception.Message)"); $unread.Add('Printers') }
@@ -12657,7 +13240,10 @@ $script:DcFactsCollector = {
         $shares = @(Get-SmbShare -ErrorAction Stop)
         $netlogonPath = ($shares | Where-Object { $_.Name -eq 'NETLOGON' } | Select-Object -First 1).Path
         $sysvolPath = ($shares | Where-Object { $_.Name -eq 'SYSVOL' } | Select-Object -First 1).Path
-        $facts.Shares = @($shares | Where-Object { -not $_.Special -and @('NETLOGON', 'SYSVOL', 'print$') -notcontains $_.Name } | ForEach-Object { "$($_.Name)|$($_.Path)" })
+        # Una impresora compartida también es un recurso compartido: ya sale con las impresoras, si se han podido leer
+        $facts.Shares = @($shares | Where-Object { -not $_.Special -and @('NETLOGON', 'SYSVOL', 'print$') -notcontains $_.Name } | ForEach-Object {
+            if ("$($_.ShareType)" -ne 'PrintQueue') { "$($_.Name)|$($_.Path)" } elseif (-not $printersRead) { "$($_.Name)|impresora" }
+        })
     }
     catch { $errors.Add("recursos compartidos: $($_.Exception.Message)"); $unread.Add('Shares') }
 
@@ -12787,6 +13373,9 @@ $script:DcFactsCollector = {
     $facts.NtlmLogonClients = 0
     $facts.NtlmLogonOldest = $null         # solo si se ha llegado al tope de eventos
     $facts.NtlmLogonAudit = $null
+    $facts.LdapBinds = @()                 # quién entra en él por LDAP con usuario y contraseña (4624): dirección||veces|cuentas
+    $facts.LdapBindClients = 0
+    $facts.LdapBindOldest = $null
     $facts.NtlmValidations = @()           # contraseñas NTLM que ha comprobado (4776): equipo|veces
     $facts.NtlmValidationClients = 0
     $facts.NtlmValidationOldest = $null
@@ -12894,16 +13483,19 @@ $script:DcFactsCollector = {
         $facts.KerberosOldest = $oldestRead
         # Quién entra en él con NTLM (4624, sin las sesiones anónimas) y qué contraseñas NTLM ha comprobado (4776). En el 4624
         # consta la dirección de quien se conecta con este DC; en el 4776, solo el nombre que da el equipo, que puede haber
-        # entrado en otro servidor
+        # entrado en otro servidor. Un enlace LDAP simple deja otro 4624: de red, con el proceso Advapi y ese paquete, y con la
+        # dirección del cliente (en el nombre del equipo consta el del propio DC)
         $ownNames = @("$($facts.Computer)", "$($facts.Computer)".Split('.')[0], "$env:COMPUTERNAME")
-        foreach ($kind in @(4624, 4776)) {
-            $filter = if ($kind -eq 4624) { " and *[EventData[Data[@Name='AuthenticationPackageName']='NTLM' and Data[@Name='TargetUserSid']!='S-1-5-7']]" } else { '' }
+        foreach ($kind in @(4624, 4776, 'LDAP')) {
+            $eventId = if ($kind -eq 4776) { 4776 } else { 4624 }
+            $package = if ($kind -eq 'LDAP') { 'MICROSOFT_AUTHENTICATION_PACKAGE_V1_0' } else { 'NTLM' }
+            $filter = if ($eventId -eq 4624) { " and *[EventData[Data[@Name='AuthenticationPackageName']='$package' and Data[@Name='TargetUserSid']!='S-1-5-7']]" } else { '' }
             $counts = @{}; $names = @{}; $accounts = @{}
             $eventCount = 0
             $oldestRead = $null
             $reader = $null
             try {
-                $query = New-Object System.Diagnostics.Eventing.Reader.EventLogQuery -ArgumentList 'Security', ([System.Diagnostics.Eventing.Reader.PathType]::LogName), "*[System[EventID=$kind and TimeCreated[timediff(@SystemTime) <= $ms]]]$filter"
+                $query = New-Object System.Diagnostics.Eventing.Reader.EventLogQuery -ArgumentList 'Security', ([System.Diagnostics.Eventing.Reader.PathType]::LogName), "*[System[EventID=$eventId and TimeCreated[timediff(@SystemTime) <= $ms]]]$filter"
                 $query.ReverseDirection = $true
                 $reader = New-Object System.Diagnostics.Eventing.Reader.EventLogReader -ArgumentList $query
                 while ($eventCount -lt $MaxEvents) {
@@ -12913,12 +13505,14 @@ $script:DcFactsCollector = {
                     $oldestRead = $record.TimeCreated
                     $values = @($record.Properties | ForEach-Object { "$($_.Value)".Trim() -replace '\|', '' })
                     $record.Dispose()
-                    if ($kind -eq 4624) {
+                    if ($eventId -eq 4624) {
                         if ($values.Count -le 18) { continue }
+                        if ($kind -eq 'LDAP' -and ($values[8] -ne '3' -or $values[9] -ne 'Advapi' -or $values[10] -ne $package)) { continue }
                         $workstation = $values[11] -replace '^\\+', ''; $account = $values[5]
                         $address = $values[18] -replace '^::ffff:', '' -replace '%\d+$', ''
                         if ($address -eq '-') { $address = '' }
                         if ($address -eq '::1' -or $address -like '127.*' -or $ownIps -contains $address) { continue }
+                        if ($kind -eq 'LDAP') { $workstation = ''; if (-not $address) { continue } }
                     }
                     else {
                         # Solo las correctas: las demás pueden ser de cualquiera que pruebe contraseñas
@@ -12938,12 +13532,16 @@ $script:DcFactsCollector = {
                     $facts.NtlmLogons = @($top | ForEach-Object { "$($_.Key)|$($names[$_.Key])|$($_.Value)|$($accounts[$_.Key] -join ', ')" })
                     $facts.NtlmLogonClients = $counts.Count; $facts.NtlmLogonOldest = $cutFrom
                 }
+                elseif ($kind -eq 'LDAP') {
+                    $facts.LdapBinds = @($top | ForEach-Object { "$($_.Key)||$($_.Value)|$($accounts[$_.Key] -join ', ')" })
+                    $facts.LdapBindClients = $counts.Count; $facts.LdapBindOldest = $cutFrom
+                }
                 else {
                     $facts.NtlmValidations = @($top | ForEach-Object { "$($_.Key)|$($_.Value)" })
                     $facts.NtlmValidationClients = $counts.Count; $facts.NtlmValidationOldest = $cutFrom
                 }
             }
-            catch { $errors.Add("eventos $kind de NTLM: $($_.Exception.Message)"); $unread.Add("Ntlm$kind") }
+            catch { $errors.Add("eventos $eventId de $(if ($kind -eq 'LDAP') { 'LDAP' } else { 'NTLM' }): $($_.Exception.Message)"); $unread.Add($(if ($kind -eq 'LDAP') { 'LdapBinds' } else { "Ntlm$kind" })) }
             finally { if ($reader) { $reader.Dispose() } }
         }
         # Quién tiene ahora una conexión LDAP abierta con él: aplicaciones, NAS, cortafuegos, impresoras...
@@ -13270,8 +13868,16 @@ function Show-DcDependencies {
         $references = Find-SysvolReferences -Roots @($roots + $localRoots + $fresher.Roots) -Pattern (Get-ServerWordPattern -Names $names)
         if ($fresher.Names.Count -gt 0) { Write-Status INFO "al SYSVOL de este DC no le ha llegado la última versión de $($fresher.Names.Count) GPO ($(Join-SpanishList $fresher.Names -Max 3)): se $(if ($fresher.Names.Count -eq 1) { 'ha' } else { 'han' }) leído en $(Join-SpanishList @($fresher.Dcs | ForEach-Object { $_.Split('.')[0] })). Revisa la replicación de SYSVOL con $(Get-HealthOptionText)." }
         if ($references.Paths.Count -gt 0) {
-            $places = @(Get-SysvolPlaceNames -Paths $references.Paths -DomainDn $domain.DistinguishedName -NetlogonRoots @($roots + $localRoots))
-            Write-Status AVISO "GPO o scripts de NETLOGON que nombran a $short o usan su IP: $(Join-SpanishList @($places) -Max 10). Revisa rutas, unidades asignadas, impresoras y servidores DNS, NTP o LDAP, y ponles el nuevo servidor o un nombre DFS."
+            $split = Split-ServerReferences -Roots @($roots + $localRoots + $fresher.Roots) -Paths $references.Paths -Names $names
+            $places = @(if ($split.Own.Count -gt 0) { Get-SysvolPlaceNames -Paths $split.Own -DomainDn $domain.DistinguishedName -NetlogonRoots @($roots + $localRoots) })
+            if ($places.Count -gt 0) { Write-Status AVISO "GPO o scripts de NETLOGON que nombran a $short o usan su IP: $(Join-SpanishList @($places) -Max 10). Revisa rutas, unidades asignadas, impresoras y servidores DNS, NTP o LDAP, y ponles el nuevo servidor o un nombre DFS." }
+            $wordPlaces = @(if ($split.Word.Count -gt 0) { Get-SysvolPlaceNames -Paths $split.Word -DomainDn $domain.DistinguishedName -NetlogonRoots @($roots + $localRoots) | Where-Object { $places -notcontains $_ } })
+            if ($wordPlaces.Count -gt 0) {
+                $wordText = "GPO o scripts de NETLOGON con la palabra '$short' suelta, que puede ser este servidor o cualquier otra cosa: $(Join-SpanishList $wordPlaces -Max 10). Míralos antes de retirarlo."
+                Write-Status INFO $wordText
+                # Un INFO no llega solo al resumen, y esto hay que mirarlo a mano
+                if ($script:SessionCaptureKey) { Add-SessionLine -Key $script:SessionCaptureKey -Level INFO -Text $wordText }
+            }
         }
         elseif ($roots.Count -eq $candidateRoots.Count -and -not $references.Skipped -and -not $fresher.Problem) { Write-Status $(if ($localSkipped.Count -gt 0) { 'INFO' } else { $noHitLevel }) "ninguna GPO ni script de NETLOGON$domainText nombra a $short$(if (-not $noHitLimit) { ' ni usa su IP' })$(if (@($references.Unsupported | Where-Object { $_ }).Count -gt 0) { ', en los archivos que se pueden revisar por dentro' })$noHitLimit." }
         if ($localSkipped.Count -gt 0) { Write-Status INFO "la copia de $(Join-SpanishList @($localSkipped.Keys | Sort-Object)) de este DC no se ha podido revisar ($(@($localSkipped.Values | Select-Object -Unique) -join '; ')): puede tener GPO o scripts que no están en la de $short." -Unread }
@@ -13330,7 +13936,7 @@ function Show-DcDependencies {
             foreach ($zone in $zones) {
                 # Una zona sin cargar da cero registros y ningún error
                 if ($zone.IsShutdown) { $unreadZones.Add("$($zone.ZoneName)"); Write-Log INFO "El servidor DNS no tiene cargada la zona $($zone.ZoneName): sus registros no se pueden leer."; continue }
-                try { $records = @(foreach ($type in 'CNAME', 'A', 'AAAA', 'SRV', 'NS') { Get-DnsServerResourceRecord @dnsTarget -ZoneName $zone.ZoneName -RRType $type -ErrorAction Stop }) }
+                try { $records = @(foreach ($type in 'CNAME', 'A', 'AAAA', 'SRV', 'MX', 'NS') { Get-DnsServerResourceRecord @dnsTarget -ZoneName $zone.ZoneName -RRType $type -ErrorAction Stop }) }
                 catch { $unreadZones.Add("$($zone.ZoneName)"); Write-Log INFO "No se pudieron leer los registros de $($zone.ZoneName): $($_.Exception.Message)"; continue }
                 $readZones.Add("$($zone.ZoneName)")
                 foreach ($rr in $records) { if ("$($rr.RecordType)" -eq 'NS' -and "$($rr.HostName)" -ne '@') { $delegatedNames.Add("$($rr.HostName).$($zone.ZoneName)") } }
@@ -13346,6 +13952,10 @@ function Show-DcDependencies {
                     if ("$($rr.RecordType)" -eq 'SRV') {
                         # Los del localizador de DCs los registra y los borra el propio DC; los demás (KMS, telefonía...), no
                         if ("$($rr.RecordData.DomainName)".TrimEnd('.') -eq $Dc.HostName -and "$($rr.HostName)" -notmatch '^_(ldap|kerberos|kpasswd|gc)(\.|$)') { $aliases.Add("$fullName (SRV)") }
+                        continue
+                    }
+                    if ("$($rr.RecordType)" -eq 'MX') {
+                        if ("$($rr.RecordData.MailExchange)".TrimEnd('.') -eq $Dc.HostName) { $aliases.Add("$fullName (correo, MX)") }
                         continue
                     }
                     if ("$($rr.RecordType)" -eq 'CNAME') {
@@ -13379,7 +13989,7 @@ function Show-DcDependencies {
             if ($aliases.Count -gt 0) {
                 Write-Status AVISO "otros nombres DNS apuntan a $($short): $(Join-SpanishList @($aliases) -Max 10). Los clientes los usan: muévelos al nuevo antes de retirarlo."
             }
-            elseif ($readZones.Count -gt 0) { Write-Status $(if ($unreadZones.Count + $missingZones.Count -eq 0 -and -not $oldDnsUnread) { $noHitLevel } else { 'INFO' }) "ningún alias, registro A o AAAA con otro nombre ni SRV de otro servicio apunta a $short en las zonas leídas ($(Join-SpanishList $readZones -Max 8))$noHitLimit." }
+            elseif ($readZones.Count -gt 0) { Write-Status $(if ($unreadZones.Count + $missingZones.Count -eq 0 -and -not $oldDnsUnread) { $noHitLevel } else { 'INFO' }) "ningún alias, registro A o AAAA con otro nombre, registro de correo (MX) ni SRV de otro servicio apunta a $short en las zonas leídas ($(Join-SpanishList $readZones -Max 8))$noHitLimit." }
             if ($soleDelegations.Count -gt 0) { Write-Status AVISO "es el único servidor DNS en el que está$(if ($soleDelegations.Count -gt 1) { 'n' }) delegado$(if ($soleDelegations.Count -gt 1) { 's' }) $(Join-SpanishList $soleDelegations -Max 6). $delegationText" }
             foreach ($shared in @($sharedDelegations | Group-Object { $_.Servers -join '|' })) {
                 $peers = Get-DelegationPeers -Servers $shared.Group[0].Servers -HostName $Dc.HostName -KnownDcs @($otherDcs | ForEach-Object { "$($_.HostName)" })
@@ -13487,6 +14097,17 @@ function Show-DcDependencies {
         if ($ldapClients.Count -gt 0) {
             Write-Status INFO "conexiones LDAP abiertas ahora: $(Join-SpanishList @($ldapClients) -Max 10). Si alguna es de una aplicación, un NAS o un cortafuegos, mira si tiene configurado $short por nombre o IP."
         }
+        # Enlaces LDAP con usuario y contraseña: los que no están conectados ahora también constan
+        $bindClients = @($Facts.LdapBinds | Where-Object { $_ })
+        if ($bindClients.Count -gt 0) {
+            $sample = if ($Facts.LdapBindOldest) { " (muestra: solo los más recientes, desde el $($Facts.LdapBindOldest.ToString('dd/MM/yyyy HH:mm')))" } else { '' }
+            $bindText = @($bindClients | Select-Object -First 15 | ForEach-Object {
+                $address, $null, $times, $accounts = "$_" -split '\|', 4
+                $details = @($(if ($dcIps.ContainsKey($address)) { & $dcLabel $address }), $(if ($accounts) { "cuenta $accounts" })) | Where-Object { $_ }
+                "$address$(if ($details) { " ($(@($details) -join '; '))" }): $(Format-Times $times)"
+            })
+            Write-Status INFO "equipos que entran en él por LDAP con usuario y contraseña (eventos 4624)$($sample): $(Join-SpanishList $bindText)$(if ([int]$Facts.LdapBindClients -gt 15) { ", de un total de $($Facts.LdapBindClients)" }). Suelen ser aplicaciones, NAS o cortafuegos con $short puesto por nombre o IP: mira cada uno antes de retirarlo."
+        }
         $smbClients = @($Facts.SmbClients)
         if ($smbClients.Count -gt 0) {
             Write-Status INFO "sesiones SMB abiertas ahora: $(Join-SpanishList @($smbClients | ForEach-Object { $parts = $_ -split '\|'; $address = $parts[0].Trim('[', ']'); "$($parts[0]) ($(if ($dcIps.ContainsKey($address)) { "$(& $dcLabel $address), " })$($parts[1]))" }) -Max 10)."
@@ -13514,16 +14135,19 @@ function Show-DcDependencies {
             $sample = if ($Facts.NtlmValidationOldest) { " (muestra: solo los más recientes, desde el $($Facts.NtlmValidationOldest.ToString('dd/MM/yyyy HH:mm')))" } else { '' }
             $validationText = @(@($Facts.NtlmValidations) | Select-Object -First 10 | ForEach-Object {
                 $workstation, $times = "$_" -split '\|', 2
-                "$(if (-not $workstation) { 'sin nombre de equipo' } elseif ($workstation -eq $short) { "$workstation (él mismo; también salen así las aplicaciones que entran por LDAP con usuario y contraseña)" } else { $workstation }): $(Format-Times $times)"
+                "$(if (-not $workstation) { 'sin nombre de equipo' } elseif (@($short, $netbios) -contains $workstation) { "$workstation (él mismo; también salen así las aplicaciones que entran por LDAP con usuario y contraseña)" } else { $workstation }): $(Format-Times $times)"
             })
-            Write-Status INFO "ha validado contraseñas con NTLM (eventos 4776)$($sample) para estos equipos, con el nombre que da cada uno: $(Join-SpanishList $validationText)$(if ([int]$Facts.NtlmValidationClients -gt 10) { ", de un total de $($Facts.NtlmValidationClients)" }). Incluye a quien entra en otro servidor que le pregunta a $($short): ese servidor buscará otro DC cuando falte. Los que se conectan con $short directamente son los de los eventos 4624.$(if ($Facts.NtlmValidationAudit -eq $false) { ' Su auditoría de validación de credenciales está desactivada ahora: los más recientes no salen.' })"
+            Write-Status INFO "ha validado contraseñas con NTLM (eventos 4776)$($sample) para estos equipos, con el nombre que da cada uno: $(Join-SpanishList $validationText)$(if ([int]$Facts.NtlmValidationClients -gt 10) { ", de un total de $($Facts.NtlmValidationClients)" }). Incluye a quien entra en otro servidor que le pregunta a $($short): ese servidor buscará otro DC cuando falte. Los que se conectan con $short directamente son los de los eventos 4624$(if ($unread -contains 'LdapBinds') { ' y los que entran por LDAP con usuario y contraseña, que no se han podido leer' }).$(if ($Facts.NtlmValidationAudit -eq $false) { ' Su auditoría de validación de credenciales está desactivada ahora: los más recientes no salen.' })"
         }
         elseif ($Facts.NtlmValidationAudit) { Write-Status INFO "no consta que haya validado contraseñas con NTLM$(if ($Facts.NtlmValidationOldest) { " en los eventos más recientes (desde el $($Facts.NtlmValidationOldest.ToString('dd/MM/yyyy HH:mm')))" } else { ' en lo que guarda su registro' }) (eventos 4776)." }
         else { Write-Status INFO "no se sabe si valida contraseñas con NTLM: no hay eventos 4776, y $(if ($Facts.NtlmValidationAudit -eq $false) { 'su auditoría de validación de credenciales está desactivada' } else { 'no se ha podido leer si se auditan' })." -Unread }
+        $bindLimit = if ($unread -contains 'LdapBinds' -or -not $Facts.NtlmLogonAudit) { '' }
+                     elseif ($Facts.LdapBindOldest) { " ni han entrado en los eventos más recientes (desde el $($Facts.LdapBindOldest.ToString('dd/MM/yyyy HH:mm')))" }
+                     else { ' ni han entrado en lo que guarda su registro' }
         if ($Facts.DnsServer) {
-            Write-Status AVISO "aquí no salen los equipos que lo usan como servidor DNS, que suele ser la dependencia principal, y pueden faltar aplicaciones que entran por LDAP con usuario y contraseña y no están conectadas ahora. Para ver los de DNS: en la consola DNS, Propiedades de $short > Registro de depuración, activa los paquetes entrantes de consulta (UDP) durante un día y revisa las IPs del archivo; después, desactívalo."
+            Write-Status AVISO "aquí no salen los equipos que lo usan como servidor DNS, que suele ser la dependencia principal, y pueden faltar aplicaciones que entran por LDAP con usuario y contraseña y no están conectadas ahora$bindLimit. Para ver los de DNS: en la consola DNS, Propiedades de $short > Registro de depuración, activa los paquetes entrantes de consulta (UDP) durante un día y revisa las IPs del archivo; después, desactívalo."
         }
-        else { Write-Status INFO "aquí pueden faltar aplicaciones que entran en él por LDAP con usuario y contraseña y no están conectadas ahora." }
+        else { Write-Status INFO "aquí pueden faltar aplicaciones que entran en él por LDAP con usuario y contraseña y no están conectadas ahora$bindLimit." }
     }
 }
 
@@ -13870,7 +14494,8 @@ function Get-SiteFromDn {
 function Get-LiveDcDuplicateText {
     param([Parameter(Mandatory)]$Server, [string[]]$LiveFqdns, [string[]]$LocalDomains)
     if (-not $Server.Conflict) { return '' }
-    $liveOne = @($LiveFqdns | Where-Object { if ($Server.DNSHostName) { $_ -eq "$($Server.DNSHostName)".TrimEnd('.') } else { "$_".Split('.')[0] -eq $Server.ShortName -and $LocalDomains -contains (Get-HostDomain $_) } }) | Select-Object -First 1
+    # El objeto de servidor lleva el nombre NetBIOS, de 15 caracteres como mucho; el del DNS puede ser más largo
+    $liveOne = @($LiveFqdns | Where-Object { if ($Server.DNSHostName) { $_ -eq "$($Server.DNSHostName)".TrimEnd('.') } else { $liveShort = "$_".Split('.')[0]; ($liveShort -eq $Server.ShortName -or ($liveShort.Length -gt 15 -and $liveShort.Substring(0, 15) -eq $Server.ShortName)) -and $LocalDomains -contains (Get-HostDomain $_) } }) | Select-Object -First 1
     if (-not $liveOne) { return '' }
     return "el objeto de servidor '$($Server.Label)' (sitio '$($Server.Site)') es un $script:ConflictText. $(if ($Server.HasNtds) { "Tiene NTDS Settings, pero no está enlazado con ninguna cuenta: comprueba en Sitios y servicios cuál de los dos usa $liveOne (atributo serverReference) antes de borrar el otro." } else { "No tiene NTDS Settings, así que no es el que usa $($liveOne): bórralo en Sitios y servicios si no tiene nada dentro." })"
 }
@@ -13885,7 +14510,9 @@ function Test-DuplicateOfAnother {
 $script:ConflictText = 'duplicado por un conflicto de replicación, con CNF en el nombre'
 
 function Get-DcTopology {
-    $configNC = (Get-ADRootDSE -ErrorAction Stop).configurationNamingContext
+    $rootDse = Get-ADRootDSE -ErrorAction Stop
+    $configNC = $rootDse.configurationNamingContext
+    $localDomainDns = Get-DomainOfDn "$($rootDse.defaultNamingContext)"
     $dsaDns = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList ([StringComparer]::OrdinalIgnoreCase)
     $dsaParents = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList ([StringComparer]::OrdinalIgnoreCase)
     $dsaGuids = @{}
@@ -13915,15 +14542,31 @@ function Get-DcTopology {
                 catch { $hasAccount = $true; Write-Log INFO "No se pudo buscar la cuenta de $($serverHost): $($_.Exception.Message)" }
             }
         }
+        # Al promoverlo, el objeto de servidor nace sin nombre DNS: el DC lo rellena después, y a los de otro sitio puede tardar en
+        # llegar. Su cuenta sí lo tiene (la de otro dominio, en el catálogo global, si este DC lo es). Sin poder leerla se deduce, solo
+        # para saber que está vivo (LiveHost): con los 15 primeros caracteres, que son los que lleva el objeto de servidor
+        $liveHost = $serverHost
+        if ($hasNtds -and $hasAccount -and -not $serverHost) {
+            $accountDomain = if ($accountDn -and $accountDn -notmatch '(\\0A|\n)DEL:') { Get-DomainOfDn $accountDn } else { '' }
+            $serverName = "$($_.Name)" -replace '(\\0A|\n)CNF:.*$', ''
+            if ($accountDomain) {
+                $where = @{}
+                if ($accountDomain -ne $localDomainDns) { $where['Server'] = "$(Get-LocalFqdn):3268" }
+                try { $serverHost = "$((Get-ADObject -Identity $accountDn -Properties dNSHostName @where -ErrorAction Stop).dNSHostName)".TrimEnd('.') }
+                catch { Write-Log INFO "No se pudo leer el nombre DNS de la cuenta de $($serverName): $($_.Exception.Message)" }
+            }
+            $liveSuffix = if ($accountDomain -and $accountDomain -ne $localDomainDns) { $accountDomain } else { $localDomainName }
+            $liveHost = if ($serverHost) { $serverHost } elseif ($liveSuffix) { "$serverName.$liveSuffix" } else { '' }
+        }
         if ($hasNtds -and $hasAccount) {
             [void]$liveNames.Add("$($_.Name)")
-            if ($serverHost) { [void]$liveNames.Add($serverHost.Split('.')[0]); [void]$liveFqdns.Add($serverHost) }
-            elseif ($localDomainName) { [void]$liveFqdns.Add("$($_.Name).$localDomainName") }
+            if ($serverHost) { [void]$liveNames.Add($serverHost.Split('.')[0]) }
+            if ($liveHost) { [void]$liveFqdns.Add($liveHost) }
         }
         # Dos objetos con el mismo nombre creados a la vez en dos DCs: AD renombra uno ('DC1<salto de línea>CNF:<GUID>'). ShortName: el
         # nombre sin esa marca. Label: el nombre en una línea
         [PSCustomObject]@{ Name = "$($_.Name)"; ShortName = "$($_.Name)" -replace '(\\0A|\n)CNF:.*$', ''; Label = "$($_.Name)" -replace '\n', ' '; Conflict = "$($_.Name)" -match '(\\0A|\n)CNF:'; DNSHostName = $serverHost; DistinguishedName = $_.DistinguishedName; Site = Get-SiteFromDn $_.DistinguishedName
-                           HasNtds = $hasNtds; HasAccount = $hasAccount; AccountDn = $accountDn; NtdsGuid = "$($dsaGuids["$($_.DistinguishedName)"])" }
+                           HasNtds = $hasNtds; HasAccount = $hasAccount; AccountDn = $accountDn; NtdsGuid = "$($dsaGuids["$($_.DistinguishedName)"])"; LiveHost = $liveHost }
     })
     return [PSCustomObject]@{ ConfigNC = $configNC; Servers = $servers; DsaDns = $dsaDns; LiveNames = $liveNames; LiveFqdns = $liveFqdns }
 }
@@ -13959,6 +14602,7 @@ function Update-RetiredDcState {
         # ("Los tipos de argumentos no coinciden")
         Candidates = (New-Object System.Collections.Generic.List[psobject]); Orphans = (New-Object System.Collections.Generic.List[string])
         EntraKerberos = $false   # el dominio tiene el objeto de Microsoft Entra Kerberos
+        EntraKeyFound = $false   # y la cuenta krbtgt_AzureAD, por su nombre: cualquier otra sin RODC no es la suya
         Unread = (New-Object System.Collections.Generic.List[string])
     }
     $script:RetiredDcState = $state
@@ -13988,6 +14632,9 @@ function Update-RetiredDcState {
     if (-not $hostSuffix) { $hostSuffix = $domain.DNSRoot }
     $forestDomains = @(@(try { (Get-ADForest -ErrorAction Stop).Domains } catch { $domain.DNSRoot }) + $hostSuffix | Where-Object { $_ } | Select-Object -Unique)
     $liveFqdns = $topology.LiveFqdns
+    # DC en marcha con los mismos 15 primeros caracteres (los que lleva su objeto de servidor) y en el mismo dominio
+    $liveServers = @($topology.Servers | Where-Object { $_.HasNtds -and $_.HasAccount -and $_.LiveHost })
+    $firstChars = { param($Fqdn) $first = "$Fqdn".Split('.')[0]; "$($first.Substring(0, [Math]::Min(15, $first.Length))).$(Get-HostDomain "$Fqdn")" }
     $byName = @{}
     # Añade o completa un candidato, identificado por su nombre completo. -Live: el DC sigue registrado (NTDS Settings) pero
     # sin actividad. Sin nombre completo (cuenta o miembro de SYSVOL de este dominio, o solo el nombre de su objeto de
@@ -14004,6 +14651,9 @@ function Update-RetiredDcState {
         }
         $Short = $hostFqdn.Split('.')[0]
         if (-not $Live -and $liveFqdns.Contains($hostFqdn)) { return }
+        # Uno en marcha del que no consta el nombre completo: puede ser este
+        $sameStart = @(if (-not $Live) { $liveServers | Where-Object { -not $_.DNSHostName -and (& $firstChars $_.LiveHost) -eq (& $firstChars $hostFqdn) } })
+        if ($sameStart.Count -gt 0) { Write-Log INFO "Rastro de '$hostFqdn' sin tener en cuenta: parece el DC en marcha '$($sameStart[0].LiveHost)', del que no consta el nombre completo (coinciden los 15 primeros caracteres)."; return }
         $HostName = $hostFqdn
         $key = $hostFqdn.ToLowerInvariant()
         if (-not $byName.ContainsKey($key)) {
@@ -14087,6 +14737,20 @@ function Update-RetiredDcState {
     # 3. Objetos de servidor sin NTDS Settings: DC degradado o limpiado sin borrar su servidor
     foreach ($server in @($topology.Servers | Where-Object { -not $_.HasNtds })) {
         if (& $ofLiveDc $server) { continue }
+        # El de un DC reinstalado con el mismo nombre en otro sitio: ese DC sigue registrado y usa el otro objeto. Sin decirlo, el resto
+        # no saldría en ningún sitio
+        $serverHost = if ($server.DNSHostName) { "$($server.DNSHostName)" } else { "$($server.ShortName).$hostSuffix" }
+        $inUse = @($liveServers | Where-Object { $_.LiveHost -eq $serverHost }) | Select-Object -First 1
+        $liveText = "$serverHost, que sigue registrado como DC,"
+        # Con un nombre largo, si a uno de los dos le falta el nombre DNS solo se pueden comparar los 15 primeros caracteres
+        if (-not $inUse) {
+            $inUse = @($liveServers | Where-Object { (-not $_.DNSHostName -or -not $server.DNSHostName) -and (& $firstChars $_.LiveHost) -eq (& $firstChars $serverHost) }) | Select-Object -First 1
+            if ($inUse) { $liveText = "'$($inUse.Label)', que sigue registrado como DC y parece el mismo (coinciden los 15 primeros caracteres del nombre)," }
+        }
+        if ($inUse) {
+            $state.Orphans.Add("el objeto de servidor '$($server.Label)' del sitio '$($server.Site)' no tiene NTDS Settings, y $liveText usa el del sitio '$($inUse.Site)': probablemente es un resto de cuando estaba en el otro. Bórralo en Sitios y servicios, si no tiene dentro nada que se siga usando.")
+            continue
+        }
         & $add -Short $(if ($server.DNSHostName) { $server.DNSHostName.Split('.')[0] } else { $server.ShortName }) -HostName $server.DNSHostName -Site $server.Site -Evidence 'objeto de servidor sin NTDS Settings' -Leftover "objeto de servidor en Sitios y servicios (sitio '$($server.Site)'$(if ($server.Conflict) { ", $script:ConflictText" }))"
     }
 
@@ -14197,18 +14861,21 @@ function Update-RetiredDcState {
 
     # 7. Cuentas krbtgt de RODC sin RODC (la del RODC se borra con él; si queda, es un resto)
     try {
-        foreach ($account in @(Get-ADUser -LDAPFilter '(sAMAccountName=krbtgt_*)' -Properties 'msDS-KrbTgtLinkBl', whenCreated -ErrorAction Stop)) {
-            # krbtgt_AzureAD es la de Microsoft Entra Kerberos: ningún RODC la usa y no es un resto. Microsoft documenta ese
-            # nombre como el del objeto; el de la cuenta puede ser krbtgt_<número>
-            if (@(@("$($account.SamAccountName)", "$($account.Name)") -match '^krbtgt[_-]AzureAD$').Count -gt 0) { continue }
+        # krbtgt_AzureAD es la de Microsoft Entra Kerberos: ningún RODC la usa y no es un resto. Microsoft documenta ese
+        # nombre como el del objeto; el de la cuenta puede ser krbtgt_<número>
+        $isEntraKey = { param($Account) @(@("$($Account.SamAccountName)", "$($Account.Name)") -match '^krbtgt[_-]AzureAD$').Count -gt 0 }
+        $keyAccounts = @(Get-ADUser -LDAPFilter '(sAMAccountName=krbtgt_*)' -Properties 'msDS-KrbTgtLinkBl', whenCreated -ErrorAction Stop)
+        $state.EntraKeyFound = @($keyAccounts | Where-Object { & $isEntraKey $_ }).Count -gt 0
+        foreach ($account in $keyAccounts) {
+            if (& $isEntraKey $account) { continue }
             if (@($account.'msDS-KrbTgtLinkBl' | Where-Object { $_ }).Count -eq 0) {
                 # Al preparar un RODC puede llegar a este DC antes que su enlace: borrarla dejaría al RODC sin su clave
                 if ($account.whenCreated -and $account.whenCreated -gt (Get-Date).AddDays(-1)) {
                     Write-Log INFO "Retirada de DCs: $($account.SamAccountName) no tiene enlace con ningún RODC, pero se creó el $($account.whenCreated.ToString('dd/MM/yyyy HH:mm')): puede faltarle replicar."
                     continue
                 }
-                $state.Orphans.Add($(if ($state.EntraKerberos) { "la cuenta $($account.SamAccountName) no la usa ningún RODC, pero este dominio tiene Microsoft Entra Kerberos y podría ser la suya: compruébalo antes de borrarla (Get-AzureADKerberosServer indica cuál usa)." }
-                                     elseif ($accountsUnread) { "la cuenta $($account.SamAccountName) no la usa ningún RODC, pero no se han podido leer las cuentas de los DCs: podría ser la de Microsoft Entra Kerberos. No la borres hasta que se puedan leer." }
+                $state.Orphans.Add($(if ($state.EntraKerberos -and -not $state.EntraKeyFound) { "la cuenta $($account.SamAccountName) no la usa ningún RODC, pero este dominio tiene Microsoft Entra Kerberos y podría ser la suya: compruébalo antes de borrarla (Get-AzureADKerberosServer indica cuál usa)." }
+                                     elseif ($accountsUnread -and -not $state.EntraKeyFound) { "la cuenta $($account.SamAccountName) no la usa ningún RODC, pero no se han podido leer las cuentas de los DCs: podría ser la de Microsoft Entra Kerberos. No la borres hasta que se puedan leer." }
                                      else { "la cuenta $($account.SamAccountName) es de un RODC que ya no existe (ningún RODC la usa): $(if (@($liveFqdns | Where-Object { @($domain.DNSRoot, $hostSuffix) -contains (Get-HostDomain $_) }).Count -ge 2) { 'compruébalo en otro DC y ' })bórrala." }))
             }
         }
@@ -14296,6 +14963,27 @@ function Get-RetiredDcLabel {
     return "$($Item.Short)"
 }
 
+# Antes de decir que no hay DCs que sustituir (102) o ya retirados (103) se vuelve a leer: los datos del menú pueden tener media
+# hora. $false si ahora no se puede leer: se queda lo que había, y con eso no se niega nada
+function Update-DcListsForMenu {
+    param([Parameter(Mandatory)][ValidateSet('102', '103')][string]$Option)
+    Write-Host "Leyendo otra vez los DCs del dominio..." -ForegroundColor DarkGray
+    if ($Option -eq '102') {
+        $previous = $script:OlderDcs
+        $script:OlderDcs = $null
+        $script:OlderDcsRetryAt = $null
+        $null = Get-OlderDomainControllers
+        if ($null -ne $script:OlderDcs) { return $true }
+        $script:OlderDcs = $previous
+        return $false
+    }
+    $previous = $script:RetiredDcState
+    try { $null = Update-RetiredDcState } catch { $script:RetiredDcState = $null; Write-Log AVISO "Retirada de DCs: no se pudieron volver a leer los DCs: $($_.Exception.Message)" }
+    if (-not (Test-RetiredDcStateUnread $script:RetiredDcState)) { return $true }
+    $script:RetiredDcState = $previous
+    return $false
+}
+
 # Texto de un candidato para la cabecera y la lista: 'DC1 (hace 3,0 días)'
 function Format-RetiredDcName {
     param([Parameter(Mandatory)]$Item)
@@ -14345,7 +15033,8 @@ function Show-RetiredDcHeaderLine {
     $text = if ($names.Count -gt 0) { ($names -join ', ') + $(if ($state.Candidates.Count -gt 3) { ', ...' }) } else { 'restos sin DC concreto' }
     if ($state.Orphans.Count -gt 0 -and $names.Count -gt 0) { $text += " y $($state.Orphans.Count) resto(s) huérfano(s)" }
     Write-Host ' DCs retirados:' -NoNewline -ForegroundColor DarkGray
-    Write-Host " $text (opción 103)" -ForegroundColor Yellow
+    # Lo que no se ha podido leer puede ser un DC que antes salía
+    Write-Host " $text (opción 103)$(if ($state.Errors.Count -gt 0) { ', con datos sin leer' })" -ForegroundColor Yellow
 }
 
 # Lo que los DCs que siguen tienen configurado y puede apuntar a un DC retirado: sus IPs (por si una se reasignó), servidores
@@ -14732,6 +15421,7 @@ function Test-RetiredDcCleanup {
         # El nombre NetBIOS de un DC de nombre largo (los 15 primeros caracteres): se revisa ese DC. Con el nombre cortado no
         # aparecería su cuenta y uno en marcha saldría como una limpieza a medias (22/12, en un 2019)
         $listedByNetbios = $false
+        $byNetbios = $null
         $nameConfirmed = $false
         if ($short.Length -eq 15) {
             $byNetbios = try { @((Get-DcTopology).Servers | Where-Object { $_.Name -eq $short -and $_.DNSHostName -and $_.DNSHostName -ne $fqdn -and (Get-HostDomain $_.DNSHostName) -eq (Get-HostDomain $fqdn) }) | Select-Object -First 1 } catch { $null }
@@ -14769,6 +15459,30 @@ function Test-RetiredDcCleanup {
             Add-SessionLine -Key 'Retirada' -Level INFO -Text "$fqdn no se ha revisado: es este DC."
             return
         }
+        # Al corregir el nombre completo puede ser otro DC con el mismo nombre corto (el de otro dominio): las direcciones, el
+        # identificador y los indicios del elegido no son suyos. Un nombre deducido o cortado a 15 caracteres sí es el mismo
+        $sameTarget = $target.HostName -eq $fqdn -or $byNetbios -or -not $target.HostName -or
+                      ($target.Deduced -and ($target.Short -eq $short -or ($short.Length -gt 15 -and $target.Short -eq $short.Substring(0, 15))))
+        if (-not $sameTarget) {
+            $listed = @($candidates | Where-Object { $_.HostName -eq $fqdn }) | Select-Object -First 1
+            if ($listed) { $target = $listed }
+            else {
+                Write-Log INFO "Retirada de DCs: se eligió $($target.HostName) y se ha escrito ${fqdn}: no se usan los datos del primero."
+                $target = $target.PSObject.Copy()
+                $target.HostName = $fqdn
+                $target.Short = $short
+                $target.IsReadOnly = $false
+                $target.RetiredOn = $null
+                $target.Inactive = $false
+                foreach ($part in 'NtdsGuids', 'Evidence', 'Leftovers', 'Ips') { $target.$part = New-Object System.Collections.Generic.List[string] }
+                $otherRecord = @($state.Records | Where-Object { $_.HostName -eq $fqdn }) | Select-Object -First 1
+                if ($otherRecord) {
+                    foreach ($ip in $otherRecord.Ips) { $target.Ips.Add($ip) }
+                    if ($otherRecord.NtdsGuid) { $target.NtdsGuids.Add($otherRecord.NtdsGuid) }
+                    $target.IsReadOnly = [bool]$otherRecord.IsReadOnly
+                }
+            }
+        }
         # La fecha, la del candidato que se llama así: el nombre completo escrito puede ser el de otro DC, y uno escrito a mano puede
         # estar en la lista. Uno de nombre largo puede constar con el NetBIOS (los 15 primeros caracteres)
         $netbiosName = if ($short.Length -gt 15) { $short.Substring(0, 15) } else { $short }
@@ -14790,9 +15504,20 @@ function Test-RetiredDcCleanup {
         $proposed = New-Object System.Collections.Generic.List[string]
         foreach ($ip in $target.Ips) { if (-not $proposed.Contains($ip)) { $proposed.Add($ip) } }
         # Solo los registros de su propio nombre: si es un alias (CNAME) de otro servidor, la dirección es de ese otro
-        foreach ($ip in @(Resolve-DnsName -Name $fqdn -Type A_AAAA -DnsOnly -ErrorAction SilentlyContinue | Where-Object { ($_.Type -eq 'A' -or $_.Type -eq 'AAAA') -and "$($_.Name)".TrimEnd('.') -eq $fqdn } | ForEach-Object { "$($_.IPAddress)" })) {
-            if (-not $proposed.Contains($ip)) { $proposed.Add($ip) }
+        $resolvedIps = @(Resolve-DnsName -Name $fqdn -Type A_AAAA -DnsOnly -ErrorAction SilentlyContinue | Where-Object { ($_.Type -eq 'A' -or $_.Type -eq 'AAAA') -and "$($_.Name)".TrimEnd('.') -eq $fqdn } | ForEach-Object { "$($_.IPAddress)" })
+        # Con un registro comodín (*), el DNS da una dirección a cualquier nombre: se pregunta por uno inventado para reconocerla
+        $wildcardIps = @()
+        $wildcardUnread = ''
+        if ($resolvedIps.Count -gt 0 -and $targetDomain) {
+            $probeName = "zz$(([guid]::NewGuid().ToString('N')).Substring(0, 12)).$targetDomain"
+            try { $wildcardIps = @(Resolve-DnsName -Name $probeName -Type A_AAAA -DnsOnly -ErrorAction Stop | Where-Object { ($_.Type -eq 'A' -or $_.Type -eq 'AAAA') -and "$($_.Name)".TrimEnd('.') -eq $probeName } | ForEach-Object { "$($_.IPAddress)" }) }
+            # Que no exista es lo normal: no hay comodín
+            catch { if ("$($_.FullyQualifiedErrorId)" -notlike 'DNS_ERROR_RCODE_NAME_ERROR*' -and "$($_.FullyQualifiedErrorId)" -notlike 'DNS_INFO_NO_RECORDS*') { $wildcardUnread = "$($_.Exception.Message)".Trim().TrimEnd('.') } }
         }
+        $byWildcard = @($resolvedIps | Where-Object { $wildcardIps -contains $_ -and -not $proposed.Contains($_) })
+        foreach ($ip in $resolvedIps) { if ($byWildcard -notcontains $ip -and -not $proposed.Contains($ip)) { $proposed.Add($ip) } }
+        if ($byWildcard.Count -gt 0) { Write-Status INFO "$short se resuelve como $(Join-SpanishList $byWildcard), pero $targetDomain tiene un registro comodín (*) que da esa dirección a cualquier nombre: no se propone. Escríbela solo si te consta que era la suya." -Indent 0 }
+        elseif ($wildcardUnread -and $proposed.Count -gt 0) { Write-Status INFO "$short se resuelve como $(Join-SpanishList $resolvedIps), y no se ha podido comprobar si la da un registro comodín (*) de $targetDomain ($wildcardUnread): confirma que era la suya." -Indent 0 }
         $ips = @(Read-RetiredDcIps -Short $short -Default @($proposed))
         Write-Log INFO "Retirada de DCs: se revisa $fqdn (IPs: $(if ($ips.Count -gt 0) { $ips -join ', ' } else { 'ninguna' }))."
 
@@ -14902,6 +15627,7 @@ function Test-RetiredDcCleanup {
         $reusedBy = @{}   # dirección suya = equipo que la tiene ahora
         $holderNotes = New-Object System.Collections.Generic.List[string]
         $sharedGpo = $false
+        $wordGpo = $false
         if ($topology) {
             # AD solo da una dirección de cada DC: las demás, de los que no se han leído por WinRM, salen de su nombre
             $readHosts = @($dcData | ForEach-Object { "$($_.HostName)" })
@@ -15010,11 +15736,11 @@ function Test-RetiredDcCleanup {
             $answers = Test-TcpPort -ComputerName $ldapHost -Port 389
             # Su nombre puede llevar todavía a una dirección que ahora tiene otro servidor: se pregunta quién es al que contesta
             $hostIps = @(Resolve-HostAddress -ComputerName $ldapHost | Where-Object { $_ } | ForEach-Object { "$_" -replace '%\d+$', '' })
-            if ($answers -and @($hostIps | Where-Object { $ipOwner.ContainsKey($_) -or $reusedBy.ContainsKey($_) }).Count -gt 0) {
+            if ($answers -and @($hostIps | Where-Object { $ipOwner.ContainsKey($_) -or $reusedBy.ContainsKey($_) -or $wildcardIps -contains $_ }).Count -gt 0) {
                 $answers = $false
                 foreach ($ip in $hostIps) {
                     if (-not (Test-TcpPort -ComputerName $ip -Port 389)) { continue }
-                    $who = if ($ipOwner.ContainsKey($ip) -or $reusedBy.ContainsKey($ip)) { Get-LdapHostName -Address $ip }
+                    $who = if ($ipOwner.ContainsKey($ip) -or $reusedBy.ContainsKey($ip) -or $wildcardIps -contains $ip) { Get-LdapHostName -Address $ip }
                     if (-not $who -or $who -eq $ldapHost) { $answers = $true; break }
                     Write-Log INFO "Retirada de DCs: en $ip, la dirección de $ldapHost, responde $who."
                 }
@@ -15079,10 +15805,25 @@ function Test-RetiredDcCleanup {
                 Write-Status INFO "$(if ($answers) { "Primero, en él: Uninstall-ADDSDomainController -ForceRemoval. Después, termina" } else { 'Termina' }) la limpieza: en Sitios y servicios de AD > $($withNtds[0].Site) > Servers > $($withNtds[0].Label), elimina 'NTDS Settings' (marca que está permanentemente desconectado) y luego el servidor; o ntdsutil > metadata cleanup > remove selected server." -Indent 4
             }
             else { & $report FALLO "$short sigue registrado como DC (NTDS Settings en el sitio '$($withNtds[0].Site)') y no responde$(if ($unknownAt.Count -gt 0) { " por su nombre, pero en $(Join-SpanishList $unknownAt) contesta un servidor LDAP que no se ha podido identificar y que podría ser él" }): si ya no existe, falta la limpieza de metadatos." }
+            # Por qué el que se ha quedado aislado puede ser este DC, y no él
+            $isolationDoubt = ''
             if (-not $ntdsPending -and -not $noAccount -and -not $answers) {
                 # Que no responda desde aquí no dice que ya no exista. Lo que consta de él en AD es un indicio más: no cambia el resultado
-                $ntdsToHost = @{ "CN=NTDS Settings,$($withNtds[0].DistinguishedName)" = $ldapHost }
-                $lastReceived = (Get-UpToDatenessDates -Server $localFqdn -NtdsToHost $ntdsToHost)[$ldapHost]
+                $ntdsToHost = @{}
+                foreach ($server in @($topology.Servers | Where-Object { $_.HasNtds -and $_.DNSHostName })) { $ntdsToHost["CN=NTDS Settings,$($server.DistinguishedName)"] = $server.DNSHostName }
+                $ntdsToHost["CN=NTDS Settings,$($withNtds[0].DistinguishedName)"] = $ldapHost
+                $receivedDates = Get-UpToDatenessDates -Server $localFqdn -NtdsToHost $ntdsToHost
+                $lastReceived = $receivedDates[$ldapHost]
+                # Si a este DC tampoco le llega nada de los demás, que no conste nada reciente de él no dice que esté parado. Los de solo
+                # lectura no cuentan: no envían cambios a nadie
+                $readOnlyHosts = @($allDcs | Where-Object { $_.IsReadOnly } | ForEach-Object { "$($_.HostName)" })
+                $otherWritable = @($topology.Servers | Where-Object { $_.HasNtds -and $_.HasAccount -and $_.DNSHostName -and $_.DNSHostName -ne $localFqdn -and $_.DNSHostName -ne $ldapHost -and $readOnlyHosts -notcontains $_.DNSHostName } | ForEach-Object { "$($_.DNSHostName)" } | Select-Object -Unique)
+                $otherDates = @($otherWritable | ForEach-Object { $receivedDates[$_] } | Where-Object { $_ -and -not (Test-FutureDate $_) } | Sort-Object -Descending)
+                if ($script:VectorUnread) { }
+                elseif ($itsReadOnly -and $otherWritable.Count -eq 0) { }
+                elseif ($otherWritable.Count -eq 0) { $isolationDoubt = 'no hay más DCs de escritura que él y este, así que por la replicación no se sabe cuál de los dos se ha quedado aislado' }
+                elseif ($otherDates.Count -eq 0) { $isolationDoubt = 'en este DC no consta ninguna replicación recibida de los demás' }
+                elseif ($otherDates[0] -lt (Get-Date).AddDays(-7)) { $isolationDoubt = "a este DC tampoco le llega nada de los demás (lo último, del $(Format-ReplicationDate $otherDates[0]))" }
                 if ($lastReceived -and (Test-FutureDate $lastReceived)) { $lastReceived = $null; $futureSync = $true } else { $futureSync = $false }
                 $lastLogon = if ($computer -and $computer.LastLogonDate -and -not $futureLogon) { $computer.LastLogonDate }
                 # AD renueva la fecha del inicio de sesión cada varios días: la de un DC en marcha puede llevar ese retraso
@@ -15093,10 +15834,10 @@ function Test-RetiredDcCleanup {
                     elseif ($futureSync) { 'la fecha de la última replicación recibida de él es futura y no sirve' }
                     elseif ($itsReadOnly) { 'es de solo lectura y no envía cambios a nadie, así que por la replicación no se sabe' }
                     else { 'no consta ninguna replicación recibida de él' }
-                    if ($lastLogon) { "su cuenta inició sesión por última vez el $($lastLogon.ToString('dd/MM/yyyy')) ($(if ($sync.Days -eq 0) { 'en este dominio esa fecha no se renueva' } else { "esa fecha puede ir hasta $($sync.Days) días por detrás" }))" }
+                    if ($lastLogon) { "su cuenta inició sesión por última vez el $($lastLogon.ToString('dd/MM/yyyy')) ($(if ($sync.Days -eq 0) { 'en este dominio esa fecha no se renueva' } else { "esa fecha puede ir hasta $($sync.Days) días por detrás$(if (-not $sync.Read) { '; es el plazo por defecto: el de este dominio no se ha podido leer' })" }))" }
                 )
                 $lately = ($lastReceived -and $lastReceived -gt (Get-Date).AddDays(-7)) -or ($lastLogon -and $lastLogon -gt (Get-Date).AddDays(-$sync.Lag))
-                Write-Status INFO "Último rastro de él en AD: $($signs -join '; '). $(if ($lately) { "Es reciente: puede seguir en marcha y no llegarse a él desde aquí (cortafuegos, DNS o red), o haberse apagado hace poco. Compruébalo en el propio servidor antes de limpiar nada: borrar los metadatos de un DC en marcha lo deja fuera del dominio." } elseif (-not $script:VectorUnread -and ($lastReceived -or ($lastLogon -and $sync.Days -ne 0))) { 'Concuerda con que ya no exista, pero no lo demuestra: puede seguir encendido y aislado.' } else { 'No dice si sigue en marcha: compruébalo en el propio servidor.' })" -Indent 4 -Unread:([bool]$script:VectorUnread)
+                Write-Status INFO "Último rastro de él en AD: $($signs -join '; '). $(if ($lately) { "Es reciente: puede seguir en marcha y no llegarse a él desde aquí (cortafuegos, DNS o red), o haberse apagado hace poco. Compruébalo en el propio servidor antes de limpiar nada: borrar los metadatos de un DC en marcha lo deja fuera del dominio." } elseif ($isolationDoubt) { "No dice si sigue en marcha: $isolationDoubt. Compruébalo en el propio servidor." } elseif (-not $script:VectorUnread -and ($lastReceived -or ($lastLogon -and $sync.Days -ne 0))) { 'Concuerda con que ya no exista, pero no lo demuestra: puede seguir encendido y aislado.' } else { 'No dice si sigue en marcha: compruébalo en el propio servidor.' })" -Indent 4 -Unread:([bool]$script:VectorUnread)
             }
             if (-not $ntdsPending) {
                 if ($elsewhere.NtdsLive.Count -gt 0) { Write-Status INFO "En $(Join-SpanishList $elsewhere.NtdsLive) consta igual: no es replicación pendiente." -Indent 4 }
@@ -15106,7 +15847,7 @@ function Test-RetiredDcCleanup {
                     $incomplete.Add("si en $(Join-SpanishList $elsewhere.Unread) ya consta como retirado")
                 }
             }
-            if (-not $noAccount -and -not $ntdsPending) { Write-Status INFO "Limpieza de metadatos$(if ($unknownAt.Count -gt 0) { ', solo cuando hayas comprobado que el que contesta no es él' }): en 'Usuarios y equipos de Active Directory', borra su cuenta de la OU Domain Controllers y marca 'Este controlador de dominio está permanentemente desconectado' (o ntdsutil > metadata cleanup > remove selected server). $(if ($inactiveItem) { "$(if ($inactiveItem.Doubt) { "Antes de borrar nada, comprueba que $short no sigue en marcha donde este DC no llega: $($inactiveItem.Doubt), así que el aislado podría ser este. " })Aunque solo esté apagado, no lo vuelvas a conectar: lleva sin actividad más que la vida útil de los objetos eliminados$(if ($null -ne $tombstoneDays) { " ($tombstoneDays días)" }) y $(if ($itsReadOnly) { 'conserva objetos ya eliminados en los demás (como es de solo lectura, no se los devolvería, pero los mostraría a los equipos que lo usan)' } else { 'los reintroduciría' })." } else { "Si solo está apagado, recupéralo antes de que pase la vida útil de los objetos eliminados sin replicar$(if ($null -ne $tombstoneDays) { " ($tombstoneDays días)" })." })" -Indent 4 }
+            if (-not $noAccount -and -not $ntdsPending) { Write-Status INFO "Limpieza de metadatos$(if ($unknownAt.Count -gt 0) { ', solo cuando hayas comprobado que el que contesta no es él' }): $(if ($isolationDoubt -and -not $inactiveItem.Doubt) { "antes de borrar nada, comprueba en el propio servidor que $short no sigue en marcha: $isolationDoubt. Si ya no existe, " })en 'Usuarios y equipos de Active Directory', borra su cuenta de la OU Domain Controllers y marca 'Este controlador de dominio está permanentemente desconectado' (o ntdsutil > metadata cleanup > remove selected server). $(if ($inactiveItem) { "$(if ($inactiveItem.Doubt) { "Antes de borrar nada, comprueba que $short no sigue en marcha donde este DC no llega: $($inactiveItem.Doubt), así que el aislado podría ser este. " })Aunque solo esté apagado, no lo vuelvas a conectar: lleva sin actividad más que la vida útil de los objetos eliminados$(if ($null -ne $tombstoneDays) { " ($tombstoneDays días)" }) y $(if ($itsReadOnly) { 'conserva objetos ya eliminados en los demás (como es de solo lectura, no se los devolvería, pero los mostraría a los equipos que lo usan)' } else { 'los reintroduciría' })." } else { "Si solo está apagado, recupéralo antes de que pase la vida útil de los objetos eliminados sin replicar$(if ($null -ne $tombstoneDays) { " ($tombstoneDays días)" })." })" -Indent 4 }
         }
         else {
             # Que este DC no vea su NTDS Settings no demuestra que esté retirado: a un DC recién promovido con una cuenta que ya
@@ -15199,7 +15940,8 @@ function Test-RetiredDcCleanup {
                 if ($selfAt.Count -eq 0 -and $computer.DistinguishedName -match ',OU=Domain Controllers,') {
                     & $report AVISO "su cuenta está en la OU Domain Controllers sin ser DC: le aplica la directiva de los DCs. $(if ($maybeAlive) { 'No la muevas hasta comprobar que el servidor no sigue en marcha como DC (arriba).' } else { 'Muévela a la OU de servidores.' })"
                 }
-                $lastText = if ($futureLogon) { "último inicio de sesión en una fecha futura, $($computer.LastLogonDate.ToString('dd/MM/yyyy')): el reloj iba adelantado o va atrasado el de este DC, y no se sabe cuándo fue" } elseif ($computer.LastLogonDate) { "último inicio de sesión hace $(Format-Age ((Get-Date) - $computer.LastLogonDate))" } else { 'sin inicios de sesión registrados' }
+                $lastText = if ($futureLogon) { "último inicio de sesión en una fecha futura, $($computer.LastLogonDate.ToString('dd/MM/yyyy')): el reloj iba adelantado o va atrasado el de este DC, y no se sabe cuándo fue" } elseif ($computer.LastLogonDate) { "último inicio de sesión hace $(Format-Age ((Get-Date) - $computer.LastLogonDate)), el $($computer.LastLogonDate.ToString('dd/MM/yyyy'))" } else { 'sin inicios de sesión registrados' }
+                $sinceText = if ($computer.LastLogonDate) { "$(Format-Age ((Get-Date) - $computer.LastLogonDate)) (el $($computer.LastLogonDate.ToString('dd/MM/yyyy')))" }
                 if ($selfAt.Count -gt 0 -or ($maybeAlive -and -not $isMember)) {
                     $keepText = "su cuenta de equipo $(if ($computer.Enabled) { 'sigue habilitada' } else { 'está deshabilitada' }) y no es de DC ($lastText): no la deshabilites ni la borres hasta comprobar que el servidor no sigue en marcha como DC (arriba)."
                     # Si es él quien contesta, ya se ha contado arriba; si no se sabe quién, la cuenta es un resto como otro
@@ -15210,11 +15952,11 @@ function Test-RetiredDcCleanup {
                     if (-not $computer.Enabled) { & $report AVISO "dices que sigue como servidor miembro, pero su cuenta de equipo está deshabilitada." }
                     elseif (-not $computer.LastLogonDate -and $logonSync.Days -ne 0) { & $report AVISO "dices que sigue como servidor miembro, pero su cuenta no ha iniciado sesión nunca: comprueba que ese servidor existe y está en el dominio." }
                     elseif ($futureLogon) { & $report AVISO "dices que sigue como servidor miembro, pero su último inicio de sesión tiene una fecha futura ($($computer.LastLogonDate.ToString('dd/MM/yyyy'))): el reloj iba adelantado o va atrasado el de este DC, y no se sabe cuándo fue. Comprueba que sigue en el dominio." }
-                    elseif ($computer.LastLogonDate -and $logonSync.Days -gt 0 -and $computer.LastLogonDate -lt (Get-Date).AddDays(-[Math]::Max(45, $logonSync.Lag))) { & $report AVISO "dices que sigue como servidor miembro, pero su cuenta no inicia sesión desde hace $(Format-Age ((Get-Date) - $computer.LastLogonDate)): comprueba que sigue en el dominio." }
+                    elseif ($computer.LastLogonDate -and $logonSync.Days -gt 0 -and $computer.LastLogonDate -lt (Get-Date).AddDays(-[Math]::Max(45, $logonSync.Lag))) { & $report AVISO "dices que sigue como servidor miembro, pero su cuenta no inicia sesión desde hace $($sinceText): comprueba que sigue en el dominio." }
                     # La fecha se renueva cada 9-14 días como mucho (o lo que diga el dominio): una anterior a la retirada es de cuando aún era DC, y una más vieja
                     # que eso no se explica por el retraso
-                    elseif ($retiredOn -and $computer.LastLogonDate -lt $retiredOn -and $logonSync.Days -gt 0 -and $computer.LastLogonDate -lt (Get-Date).AddDays(-$logonSync.Lag)) { & $report AVISO "dices que sigue como servidor miembro, pero su cuenta no inicia sesión desde hace $(Format-Age ((Get-Date) - $computer.LastLogonDate)), antes de la retirada: comprueba que sigue en el dominio." }
-                    elseif ($retiredOn -and $computer.LastLogonDate -and $computer.LastLogonDate -lt $retiredOn) { Write-Status INFO "dices que sigue como servidor miembro: AD aún no tiene un inicio de sesión suyo posterior a la retirada (el último, hace $(Format-Age ((Get-Date) - $computer.LastLogonDate))). $(if ($logonSync.Days -gt 0) { "Esa fecha puede llevar hasta $($logonSync.Days) días de retraso" } else { 'En este dominio AD no la renueva (msDS-LogonTimeSyncInterval = 0)' })." }
+                    elseif ($retiredOn -and $computer.LastLogonDate -lt $retiredOn -and $logonSync.Days -gt 0 -and $computer.LastLogonDate -lt (Get-Date).AddDays(-$logonSync.Lag)) { & $report AVISO "dices que sigue como servidor miembro, pero su cuenta no inicia sesión desde hace $sinceText, antes de la retirada: comprueba que sigue en el dominio." }
+                    elseif ($retiredOn -and $computer.LastLogonDate -and $computer.LastLogonDate -lt $retiredOn) { Write-Status INFO "dices que sigue como servidor miembro: AD aún no tiene un inicio de sesión suyo posterior a la retirada (el último, hace $(Format-Age ((Get-Date) - $computer.LastLogonDate)), el $($computer.LastLogonDate.ToString('dd/MM/yyyy'))). $(if ($logonSync.Days -gt 0) { "Esa fecha puede llevar hasta $($logonSync.Days) días de retraso$(if (-not $logonSync.Read) { ' (el plazo por defecto: el de este dominio no se ha podido leer)' })" } else { 'En este dominio AD no la renueva (msDS-LogonTimeSyncInterval = 0)' })." }
                     elseif ($logonSync.Days -eq 0) { Write-Status INFO "dices que sigue como servidor miembro, y aquí no se puede comprobar: en este dominio AD no renueva la fecha del último inicio de sesión (msDS-LogonTimeSyncInterval = 0). $($lastText.Substring(0, 1).ToUpper())$($lastText.Substring(1))." }
                     else { Write-Status OK "sigue como servidor miembro ($lastText)." }
                 }
@@ -15288,6 +16030,12 @@ function Test-RetiredDcCleanup {
             # Uno sin cuenta puede ser él: sale en el apartado 4, porque es de todo el dominio, pero no deja darla por limpia
             $maybeDfs = -not $computerDn -and $ownDomain -and $dfsOrphans.Count -gt 0
         }
+        # Lo mismo con una cuenta krbtgt de RODC sin RODC, si él lo era o no consta que no lo fuera (su ficha del log lo dice). La de
+        # Microsoft Entra Kerberos no cuenta: si ya se ha reconocido por su nombre, la que queda no es la suya
+        $itsRecords = @($state.Records | Where-Object { "$($_.HostName)" -eq $fqdn })
+        $wasWritable = -not $target.IsReadOnly -and $itsRecords.Count -gt 0 -and @($itsRecords | Where-Object { $_.IsReadOnly }).Count -eq 0
+        $krbLeft = @(if (-not $isStillDc -and $ownDomain -and -not $wasWritable) { $state.Orphans | Where-Object { $_ -like 'la cuenta krbtgt*' } | ForEach-Object { ("$_" -split ' ')[2] } })
+        if ($state.EntraKerberos -and -not $state.EntraKeyFound -and $krbLeft.Count -eq 1) { $krbLeft = @() }
         if ($topology) {
             try {
                 $owners = @(Get-ADObject -SearchBase "CN=Sites,$($topology.ConfigNC)" -LDAPFilter '(objectClass=nTDSConnection)' -Properties fromServer, options -ErrorAction Stop |
@@ -15394,7 +16142,7 @@ function Test-RetiredDcCleanup {
             if ($terminalUsers.Count -gt 0) {
                 & $report $memberLevel "$(if ($terminalUsers.Count -eq 1) { '1 usuario tiene' } else { "$($terminalUsers.Count) usuarios tienen" }) el perfil o la carpeta de Escritorio remoto en \\$($short): $(Join-SpanishList @($terminalUsers | ForEach-Object { $_.SamAccountName }) -Max 8)."
             }
-            if ($users.Count -eq 0 -and $terminalUsers.Count -eq 0) { Write-Status OK "ningún usuario$(if ($otherDomain) { " de $($domain.DNSRoot)" }) tiene la carpeta personal, el perfil móvil o el script de inicio en él$shortNote." }
+            if ($users.Count -eq 0 -and $terminalUsers.Count -eq 0) { Write-Status OK "ningún usuario$(if ($otherDomain -or @($forest.Domains).Count -gt 1) { " de $($domain.DNSRoot)" }) tiene la carpeta personal, el perfil móvil o el script de inicio en él$shortNote." }
         }
         catch { $incomplete.Add("los usuarios ($($_.Exception.Message))") }
         # Software instalado por GPO e impresoras de AD con rutas a él
@@ -15473,7 +16221,7 @@ function Test-RetiredDcCleanup {
                             $namedIn = @($records | Where-Object {
                                 $value = $_.RecordData
                                 (-not $isMember -and "$($_.HostName).$zoneName" -eq $fqdn) -or
-                                @("$($value.NameServer)", "$($value.DomainName)", "$($value.HostNameAlias)", "$($value.PtrDomainName)" | ForEach-Object { $_.TrimEnd('.') }) -contains $fqdn -or
+                                @("$($value.NameServer)", "$($value.DomainName)", "$($value.HostNameAlias)", "$($value.PtrDomainName)", "$($value.MailExchange)" | ForEach-Object { $_.TrimEnd('.') }) -contains $fqdn -or
                                 @("$($value.IPv4Address)", "$($value.IPv6Address)" | Where-Object { $_ -and $activeIps -contains $_ }).Count -gt 0
                             } | ForEach-Object { if ("$($_.HostName)" -eq '@') { $zoneName } else { "$($_.HostName).$zoneName" } } | Select-Object -Unique)
                             foreach ($name in $namedIn) { $staleNames.Add($name) }
@@ -15500,6 +16248,7 @@ function Test-RetiredDcCleanup {
                                     }
                                 }
                                 'PTR' { if ("$($rr.RecordData.PtrDomainName)".TrimEnd('.') -eq $fqdn) { & $addDns 'Ptr' $display } }
+                                'MX' { if ("$($rr.RecordData.MailExchange)".TrimEnd('.') -eq $fqdn) { & $addDns 'Mx' $display } }
                                 { $_ -eq 'A' -or $_ -eq 'AAAA' } {
                                     $address = if ("$($rr.RecordType)" -eq 'A') { "$($rr.RecordData.IPv4Address)" } else { "$($rr.RecordData.IPv6Address)" }
                                     # Su registro A es el de su nombre completo (no el mismo nombre corto en la zona de otro dominio)
@@ -15586,6 +16335,8 @@ function Test-RetiredDcCleanup {
                     if ($ptr.Count -gt 0 -and -not $isMember) { & $report AVISO "registros PTR que apuntan a él: $(& $more $ptr)." }
                     $cname = @(& $list 'Cname')
                     if ($cname.Count -gt 0) { & $report $memberLevel "alias (CNAME) que apuntan a él: $(& $more $cname). Los equipos que los usan llegan a él: muévelos al servidor que da ahora ese servicio." }
+                    $mx = @(& $list 'Mx')
+                    if ($mx.Count -gt 0) { & $report $memberLevel "registros de correo (MX) que apuntan a él: $(& $more $mx). El correo de $(if ($mx.Count -gt 1) { 'esos nombres' } else { 'ese nombre' }) se envía a él: pon el servidor que lo recibe ahora o, si ya no lo recibe ninguno, bórra$(if ($mx.Count -gt 1) { 'los' } else { 'lo' })." }
                     # Si el nombre es el de otro equipo del dominio, la IP se ha reutilizado: ese registro no es un resto
                     $otherUnread = New-Object System.Collections.Generic.List[string]
 
@@ -15711,8 +16462,14 @@ function Test-RetiredDcCleanup {
                     $sharedPaths = @($references.Paths | Where-Object { $ownPaths -notcontains $_ })
                     if ($sharedPaths.Count -gt 0) { $sharedGpo = $true; Write-Status INFO "GPO o scripts de NETLOGON que no lo nombran, pero usan una dirección suya que ahora tiene $(Join-SpanishList @($reusedBy.Values | Sort-Object -Unique)): $(Join-SpanishList @(Get-SysvolPlaceNames -Paths $sharedPaths -DomainDn $domain.DistinguishedName -NetlogonRoots $roots) -Max 10). Si se pusieron para ese equipo, están bien; si son de antes, cámbialos." }
                 }
-                if ($ownPaths.Count -gt 0) {
-                    $places = @(Get-SysvolPlaceNames -Paths $ownPaths -DomainDn $domain.DistinguishedName -NetlogonRoots $roots)
+                $split = Split-ServerReferences -Roots @($roots + $fresher.Roots) -Paths $ownPaths -Names @($names | Where-Object { -not $reusedBy.ContainsKey("$_") })
+                $places = @(if ($split.Own.Count -gt 0) { Get-SysvolPlaceNames -Paths $split.Own -DomainDn $domain.DistinguishedName -NetlogonRoots $roots })
+                $wordPlaces = @(if ($split.Word.Count -gt 0) { Get-SysvolPlaceNames -Paths $split.Word -DomainDn $domain.DistinguishedName -NetlogonRoots $roots | Where-Object { $places -notcontains $_ } })
+                if ($wordPlaces.Count -gt 0) {
+                    $wordGpo = $true
+                    Write-Status INFO "GPO o scripts de NETLOGON con la palabra '$short' suelta, que puede ser el DC retirado o cualquier otra cosa: $(Join-SpanishList $wordPlaces -Max 10). Míralos."
+                }
+                if ($places.Count -gt 0) {
                     & $report $memberLevel "GPO o scripts de NETLOGON que lo nombran o usan su IP: $(Join-SpanishList @($places) -Max 10). Revisa unidades asignadas, scripts, servidores DNS o NTP por GPO e impresoras."
                 }
                 elseif ($references.Paths.Count -gt 0) { }
@@ -15773,8 +16530,14 @@ function Test-RetiredDcCleanup {
             elseif ($maybeDfs -and -not $noTrace) {
                 Write-Status AVISO "sin más restos de $short, pero no se puede dar por limpia: en la replicación DFS de carpetas de datos hay $(if ($dfsOrphans.Count -eq 1) { 'un miembro' } else { "$($dfsOrphans.Count) miembros" }) sin cuenta de equipo (abajo, en el apartado 4), y $(if ($dfsOrphans.Count -eq 1) { 'puede ser él' } else { 'alguno puede ser él' })." -Indent 0
             }
+            elseif ($krbLeft.Count -gt 0 -and -not $noTrace) {
+                Write-Status AVISO "sin más restos de $short, pero no se puede dar por limpia: $(if ($krbLeft.Count -eq 1) { "ningún RODC usa la cuenta $($krbLeft[0]) (abajo, en el apartado 4), y puede ser la suya" } else { "ningún RODC usa las cuentas $(Join-SpanishList $krbLeft) (abajo, en el apartado 4), y alguna puede ser la suya" })$(if (-not $target.IsReadOnly) { ' si era un RODC' })." -Indent 0
+            }
             elseif ($sharedGpo -and -not $noTrace) {
                 Write-Status AVISO "sin más restos de $short, pero no se puede dar por limpia: comprueba si las GPO o los scripts que usan su dirección (arriba) se refieren al equipo que la tiene ahora o son de antes." -Indent 0
+            }
+            elseif ($wordGpo -and -not $noTrace) {
+                Write-Status AVISO "sin más restos de $short, pero antes de darla por limpia mira si las GPO o los scripts con esa palabra (arriba) se refieren a él." -Indent 0
             }
             elseif ($otherDomain -and -not $noTrace) {
                 Write-Status OK "no quedan restos de $short en lo que se ve desde $($domain.DNSRoot)$shortNote. Para darla por limpia del todo, ejecuta esta opción en un DC de $targetDomain (sus usuarios, GPO, espacios y grupos DFS, replicación de SYSVOL, zonas DNS y DCs).$accountText" -Indent 0
@@ -16035,6 +16798,7 @@ $script:ProtocolUsageCollector = {
     # Kerberos: servicio de autenticación (4768) y operaciones de vales de servicio (4769)
     $out.KerberosAudit = $false; $out.KerberosFailureAudit = $null
     $out.KerberosMissing = @(); $out.KerberosFailureMissing = @(); $out.KerberosMissingDeduced = $false
+    $out.Rc4Session = @(); $out.Rc4SessionCount = 0; $out.Rc4SessionGroups = 0
     $out.Rc4 = @(); $out.Rc4Count = 0; $out.Rc4Groups = 0; $out.Rc4Services = @(); $out.EtypeFailures = @(); $out.EtypeFailureCount = 0; $out.EtypeFailuresGroups = 0
     try {
         if ($out.AuditPolicyRead) {
@@ -16067,6 +16831,19 @@ $script:ProtocolUsageCollector = {
             $out.Rc4 = @($grouped.Top); $out.Rc4Groups = $grouped.Total
             # Todos los servicios, también los que no estén entre los que más se repiten: los de otro dominio se arreglan de otra manera
             $out.Rc4Services = @($rc4Events | ForEach-Object { if ($_.Id -eq 4768) { 'krbtgt' } else { "$($_.Properties[2].Value)" } } | Sort-Object -Unique)
+            # Un cliente que solo ofrece RC4 puede recibir un ticket AES con clave de sesión RC4: el cifrado del ticket no lo delata.
+            # Sin las actualizaciones de 2025 ese campo no está, pero el 4768 de ese cliente sale con RC4 (lo que va para él)
+            $weakSession = @('0x17', '0x18', '0x1', '0x3' | ForEach-Object { "Data[@Name='SessionKeyEncryptionType']='$_'" }) -join ' or '
+            $aesTicket = @('0x11', '0x12', '0x13', '0x14' | ForEach-Object { "Data[@Name='TicketEncryptionType']='$_'" }) -join ' or '
+            $sessionEvents = @(& $read 'Security' "*[System[(EventID=4768 or EventID=4769) and $time]] and *[EventData[($weakSession) and ($aesTicket)]]" $MaxEvents)
+            $out.Rc4SessionCount = $sessionEvents.Count
+            $grouped = & $group @($sessionEvents | ForEach-Object {
+                $data = & $fieldsOf $_ 'TargetUserName', 'ServiceName', 'IpAddress', 'SessionKeyEncryptionType', 'ClientAdvertizedEncryptionTypes'
+                $offers = if (-not $data.ClientAdvertizedEncryptionTypes) { '' } elseif ($data.ClientAdvertizedEncryptionTypes -match 'AES') { 'AES' } else { 'RC4' }
+                "$($data.TargetUserName)|$(if ($_.Id -eq 4768) { 'krbtgt' } else { $data.ServiceName })|$(& $ip $data.IpAddress)|0x$('{0:X}' -f [int]$data.SessionKeyEncryptionType)|$offers"
+            })
+            $out.Rc4Session = @($grouped.Top); $out.Rc4SessionGroups = $grouped.Total
+
         }
         if ($out.KerberosAudit -or $out.AuditPolicyRead) {
             $failed = @(& $read 'Security' "*[System[(EventID=4768 or EventID=4769) and $time]] and *[EventData[Data[@Name='Status']='0xe' or Data[@Name='Status']='0xE']]" $MaxEvents)
@@ -16198,7 +16975,7 @@ $script:ProtocolUsageCollector = {
     }
     catch { $errors.Add("LDAP: $($_.Exception.Message)") }
 
-    # NTLMv1 en los inicios de sesión en este DC (4624) y, si está la auditoría de NTLM del dominio, el NTLM que pasa por él (8004)
+    # NTLMv1 (o LM, aún más antiguo) en los inicios de sesión en este DC (4624) y, si está la auditoría de NTLM del dominio, el NTLM que pasa por él (8004)
     $out.LogonAudit = $false; $out.NtlmV1 = @(); $out.NtlmV1Count = 0; $out.NtlmV1Groups = 0; $out.NtlmV1Anonymous = 0
     $out.NtlmAudit = $false; $out.Ntlm = @(); $out.NtlmCount = 0; $out.NtlmGroups = 0
     try {
@@ -16207,18 +16984,18 @@ $script:ProtocolUsageCollector = {
         # También con la auditoría apagada: lo que se anotó antes de apagarla sigue en el registro
         if ($out.AuditPolicyRead -or $out.LogonAudit) {
             # Los inicios de sesión anónimos (S-1-5-7) se anotan como NTLM V1 aunque no lo usen: no cuentan (KB 4090105)
-            $v1All = @(& $read 'Security' "*[System[EventID=4624 and $time]] and *[EventData[Data[@Name='LmPackageName']='NTLM V1']]" $MaxEvents)
+            $v1All = @(& $read 'Security' "*[System[EventID=4624 and $time]] and *[EventData[(Data[@Name='LmPackageName']='NTLM V1' or Data[@Name='LmPackageName']='LM')]]" $MaxEvents)
             $v1 = @($v1All | Where-Object { "$($_.Properties[4].Value)" -ne 'S-1-5-7' })
             $out.NtlmV1Anonymous = $v1All.Count - $v1.Count
             $out.NtlmV1AnonymousLimited = $v1All.Count -ge $MaxEvents
             $out.NtlmV1Limited = $out.NtlmV1AnonymousLimited
             if ($out.NtlmV1Limited -and $out.NtlmV1Anonymous -gt 0) {
                 # Los anónimos han ocupado parte del tope y no se ve lo anterior: se vuelve a leer sin ellos
-                $v1 = @(& $read 'Security' "*[System[EventID=4624 and $time]] and *[EventData[Data[@Name='LmPackageName']='NTLM V1' and Data[@Name='TargetUserSid']!='S-1-5-7']]" $MaxEvents)
+                $v1 = @(& $read 'Security' "*[System[EventID=4624 and $time]] and *[EventData[(Data[@Name='LmPackageName']='NTLM V1' or Data[@Name='LmPackageName']='LM') and Data[@Name='TargetUserSid']!='S-1-5-7']]" $MaxEvents)
                 $out.NtlmV1Limited = $v1.Count -ge $MaxEvents
             }
             $out.NtlmV1Count = $v1.Count
-            $grouped = & $group @($v1 | ForEach-Object { "$($_.Properties[5].Value)|$(& $ip $_.Properties[18].Value)|$($_.Properties[11].Value)" })
+            $grouped = & $group @($v1 | ForEach-Object { "$($_.Properties[5].Value)|$(& $ip $_.Properties[18].Value)|$($_.Properties[11].Value)$(if ("$($_.Properties[14].Value)" -eq 'LM') { ', con LM' })" })
             $out.NtlmV1 = @($grouped.Top); $out.NtlmV1Groups = $grouped.Total
             $out.LogonSince = & $oldest 'Security' "*[System[EventID=4624 and $time]]"
             if ($out.LogonSince) { $out.LogonSince = & $auditedSince $out.LogonSince '0cce9215-69ae-11d9-bed3-505054503030' '%%8449' '%%8448' $out.LogonSince }
@@ -16290,7 +17067,7 @@ $script:ProtocolUsageCollector = {
     }
     catch { $errors.Add("NTLM contra otros servidores: $($_.Exception.Message)") }
 
-    # SMB1: si está habilitado y, con la auditoría de acceso (Windows Server 2016 o posterior), quién lo usa
+    # SMB1: si está habilitado y, con la auditoría de acceso (Windows Server 2016 o posterior; 2012 R2, con KB4022720), quién lo usa
     $out.Smb1Enabled = $null; $out.Smb1AuditAvailable = $false; $out.Smb1Audit = $false; $out.Smb1 = @(); $out.Smb1Count = 0; $out.Smb1Unread = $false
     try {
         $smb = Get-SmbServerConfiguration -ErrorAction Stop
@@ -16560,7 +17337,7 @@ function Test-LegacyProtocolUsage {
     # Con eventos de estos días, la auditoría se ha desactivado hace poco: lo que haya se muestra igual
     $stoppedAudit = @($kerberosRead | Where-Object { -not $_.Data.KerberosAudit -and $_.Data.KerberosSince } | ForEach-Object { $_.Short })
     if ($stoppedAudit.Count -gt 0) { Write-Status AVISO "$(Join-SpanishList $stoppedAudit): la auditoría de los tickets de Kerberos emitidos (eventos 4768/4769) no está activa ahora. Solo hay datos de cuando lo estaba." }
-    $stoppedClean = @($kerberosRead | Where-Object { $stoppedAudit -contains $_.Short -and [int]$_.Data.Rc4Count -eq 0 } | ForEach-Object { $_.Short })
+    $stoppedClean = @($kerberosRead | Where-Object { $stoppedAudit -contains $_.Short -and [int]$_.Data.Rc4Count -eq 0 -and [int]$_.Data.Rc4SessionCount -eq 0 } | ForEach-Object { $_.Short })
     if ($stoppedClean.Count -gt 0) { Write-Status INFO "en los datos que quedan en $(Join-SpanishList $stoppedClean) no hay ningún ticket con RC4 ni DES." -Indent 4 }
     $neverAudit = @($noAudit | Where-Object { $stoppedAudit -notcontains $_ })
     if ($neverAudit.Count -gt 0) { & $noAuditText $neverAudit '4768/4769' 'los tickets de Kerberos emitidos' }
@@ -16591,10 +17368,26 @@ function Test-LegacyProtocolUsage {
         if (-not $oldLevel -and $trustTickets.Count -gt 0) { Write-Status INFO "Los tickets hacia $(Join-SpanishList $trustTickets) son de paso a otro dominio: los cifra la clave de la confianza, no la de la cuenta, y no se arreglan cambiando contraseñas. Si aún no está activado, activa AES en los dos lados de la confianza (propiedades de la confianza > 'El otro dominio admite cifrado AES de Kerberos'); si ya lo está en este, son de antes de activarlo o falta en el otro lado." -Indent 4 }
         if (-not $oldLevel -and $accountTickets.Count -gt 0) { Write-Status INFO "Cuenta sin claves AES: cambia su contraseña (la cuenta que ejecuta el script, opción 100). Cuenta limitada a RC4 en msDS-SupportedEncryptionTypes (las lista la opción 8): suma 0x18 (AES) a su valor si su servicio lo admite. Servicio o equipo que solo admite RC4: actualízalo o, como excepción, añade RC4 a su msDS-SupportedEncryptionTypes." -Indent 4 }
     }
+    # Tickets con AES y clave de sesión RC4 o DES: aparte, porque no los arregla cambiar la contraseña de la cuenta ni del servicio
+    $rc4SessionTotal = ($results | ForEach-Object { [int]$_.Data.Rc4SessionCount } | Measure-Object -Sum).Sum
+    if ($rc4SessionTotal -gt 0) {
+        $session = @(& $entries 'Rc4Session')
+        $sessionText = @($session | ForEach-Object { $p = $_ -split '\|'; '{0} -> {1} desde {2} (sesión {3}{4}) en {5}: {6}' -f $p[0], $p[1], $p[2], $p[3], $(if ($p[4] -eq 'RC4') { ', solo ofrece RC4 o DES' } elseif ($p[4] -eq 'AES') { ', también ofrece AES' }), $p[6], (Format-Times $p[5]) })
+        $sessionGroups = & $groupsOf 'Rc4Session'
+        Write-Status AVISO "$(& $countText 'Rc4SessionCount') ticket(s) con AES, pero con clave de sesión RC4 o DES, en $days días: $(& $summaryOf $sessionText $sessionGroups)."
+        if ($sessionText.Count -gt 3) {
+            Write-Host "      Detalle (cuenta -> servicio, equipo que lo pide, clave de sesión y DC):" -ForegroundColor DarkGray
+            & $showList $sessionText 'Yellow' 15 $sessionGroups
+        }
+        & $foundSince @($results | Where-Object { [int]$_.Data.Rc4SessionCount -gt 0 }) 'KerberosSince'
+        $offered = @($session | ForEach-Object { ($_ -split '\|')[4] })
+        if ($offered -contains 'RC4') { Write-Status INFO "Los equipos que solo ofrecen RC4 o DES dejarán de entrar al quitar RC4. Se arregla en ellos: actualízalos o activa AES en su Kerberos. Cambiar la contraseña de la cuenta o del servicio no sirve." -Indent 4 }
+        if (@($offered | Where-Object { $_ -ne 'RC4' }).Count -gt 0) { Write-Status INFO "En los que no pone que solo ofrecen RC4 o DES no consta por qué la clave de sesión no es AES: mira el cifrado que admite ese equipo y el msDS-SupportedEncryptionTypes del servicio antes de quitar RC4." -Indent 4 }
+    }
     if ($oldLevel) { Write-Status AVISO "el nivel funcional del dominio es $(Get-FunctionalLevelName $domainLevel): con él, el KDC cifra con RC4 todos los tickets de inicio de sesión, aunque krbtgt y las cuentas tengan claves AES. Cambiar contraseñas no lo arregla: sube el nivel a Windows Server 2008 o superior (opción 10)." }
     # También con hallazgos en algún DC: los demás se nombran con lo que se ha visto en ellos
     # (los que solo auditan la mitad de los tickets ya tienen su AVISO: de ellos no se da por bueno)
-    $rc4Clean = @($kerberosRead | Where-Object { $_.Data.KerberosAudit -and [int]$_.Data.Rc4Count -eq 0 -and @($_.Data.KerberosMissing | Where-Object { $_ }).Count -eq 0 })
+    $rc4Clean = @($kerberosRead | Where-Object { $_.Data.KerberosAudit -and [int]$_.Data.Rc4Count -eq 0 -and [int]$_.Data.Rc4SessionCount -eq 0 -and @($_.Data.KerberosMissing | Where-Object { $_ }).Count -eq 0 })
     if ($rc4Clean.Count -gt 0) {
         & $nothing $rc4Clean 'KerberosSince' 'ningún ticket con RC4 ni DES'
         Write-Status INFO "Una cuenta sin claves AES puede no salir aquí, porque su ticket de inicio de sesión va cifrado con la clave de krbtgt: las que no las tienen están en la opción 8." -Indent 4
@@ -16671,7 +17464,7 @@ function Test-LegacyProtocolUsage {
     # no el del ticket: probado en un 2019 sin esas actualizaciones. Para krbtgt no sirve la lista de arriba
     $requestOnly = @($results | Where-Object { -not $oldLevel -and $_.Data.KerberosRead -and $_.Data.KerberosAudit -and $_.Keys -and $_.Keys.Audit4768 -and -not $_.Keys.KeyFields } | ForEach-Object { $_.Short })
     if ($requestOnly.Count -gt 0) {
-        Write-Status INFO "En $(Join-SpanishList $requestOnly) ($script:AesNoKeyFieldsText), los tickets de inicio de sesión (-> krbtgt) con RC4 indican que el equipo pidió RC4 o que la cuenta no tiene claves AES, no que el ticket vaya cifrado con RC4. Que no salga ninguno solo vale para los tickets de servicio: no dice nada de krbtgt."
+        Write-Status INFO "En $(Join-SpanishList $requestOnly) ($script:AesNoKeyFieldsText), los tickets de inicio de sesión (-> krbtgt) con RC4 indican que el equipo pidió RC4 o que la cuenta no tiene claves AES, no que el ticket vaya cifrado con RC4. Que no salga ninguno solo vale para los tickets de servicio: no dice nada de krbtgt. Tampoco anotan la clave de sesión: un equipo que solo ofrece RC4 se ve en su inicio de sesión, no en los tickets de servicio que pide."
     }
     if ($withoutKeyFields.Count -gt 0) {
         Write-Status INFO "$(Join-SpanishList $withoutKeyFields): sus eventos 4768 no anotan las claves de krbtgt ni con qué va cifrado el ticket ($script:AesNoKeyFieldsText); se deducen por fechas (opción 8)."
@@ -16852,7 +17645,13 @@ function Test-LegacyProtocolUsage {
             else { $dates = & $passwordOf $r $name; $setDate = $dates.Set; $validFrom = $dates.ValidFrom }
             $text = "evento 42 del KDC en $($r.Short): carece de claves seguras (AES) para '$name' ($(if ($r.Keys.WeakSince) { 'al menos ' })$(Format-Times $weak.Times) en 30 días, la última el $($weak.Time.ToString('dd/MM/yyyy HH:mm')))"
             if ($setDate -and $weak.Time -lt $setDate) { Write-Status INFO "$text; su contraseña se cambió después ($($setDate.ToString('dd/MM/yyyy HH:mm'))): resuelto si no vuelve a aparecer." }
-            elseif ($validFrom -and $weak.Time -lt $validFrom) { Write-Status INFO "$text; su contraseña se cambió poco antes ($($setDate.ToString('dd/MM/yyyy HH:mm'))) y pudo llegar a $($r.Short) después del evento: resuelto si no vuelve a aparecer." }
+            elseif ($validFrom -and $weak.Time -lt $validFrom) {
+                # El mismo criterio que con el 202: pudo llegar después, pero no consta que esté resuelto. Con claves AES posteriores, sí
+                $soonText = "$text; su contraseña se cambió poco antes ($($setDate.ToString('dd/MM/yyyy HH:mm'))) y pudo llegar a $($r.Short) después del evento"
+                $laterAes = if ($name -eq 'krbtgt') { $krbtgtAesTime[$r.Short] }
+                if ($laterAes) { Write-Status INFO "$soonText. El $($laterAes.ToString('dd/MM/yyyy HH:mm')) ese KDC ya usaba claves AES de krbtgt: resuelto si no vuelve a aparecer." }
+                else { Write-Status $(if ($name -eq 'krbtgt') { 'FALLO' } else { 'AVISO' }) "$($soonText): resuelto si no vuelve a aparecer." }
+            }
             elseif ($name -eq 'krbtgt' -and $krbtgtKeysTime[$r.Short] -and $krbtgtKeysTime[$r.Short] -gt $weak.Time) { Write-Status INFO "$text; después, el $($krbtgtKeysTime[$r.Short].ToString('dd/MM/yyyy HH:mm')), ese KDC ya tenía claves AES de krbtgt: resuelto si no vuelve a aparecer." }
             elseif ($name -eq 'krbtgt' -and $krbtgtAesTime[$r.Short] -and $krbtgtAesTime[$r.Short] -gt $weak.Time) { Write-Status AVISO "$text; pero después, el $($krbtgtAesTime[$r.Short].ToString('dd/MM/yyyy HH:mm')), ese KDC cifró un ticket de inicio de sesión con AES. Los datos se contradicen: no se puede asegurar que krbtgt tenga claves AES. Ante la duda, restablécela (procedimiento en la opción 10)." }
             elseif ($name -eq 'krbtgt' -and -not $r.IsReadOnly -and $oldLevel) { Write-Status FALLO "$text. Sube antes el nivel funcional del dominio (apartado 1); si después sigue saliendo, restablece krbtgt (procedimiento en la opción 10)." }
@@ -17098,7 +17897,7 @@ function Test-LegacyProtocolUsage {
             Write-Status AVISO "$($entry.Short): SMB1 habilitado; sin datos de quién lo usa: la auditoría de SMB1 no está activa."
             $smb1Help = $true
         }
-        else { Write-Status AVISO "$($entry.Short): SMB1 habilitado; su Windows no puede registrar quién lo usa. Retira ese DC o deshabilítalo cuando no quede ningún equipo con Windows XP o 2003, ni impresoras, escáneres o NAS antiguos que lo necesiten." }
+        else { Write-Status AVISO "$($entry.Short): SMB1 habilitado; su Windows no puede registrar quién lo usa (en 2012 R2 hace falta la actualización KB4022720, de junio de 2017, o una posterior). Si es un 2012 R2, instálala y activa la auditoría; si no, retira ese DC o deshabilita SMB1 cuando no quede ningún equipo con Windows XP o 2003, ni impresoras, escáneres o NAS antiguos que lo necesiten." }
     }
     if ($smb1Help) { Show-ProtocolAuditHelp 'Smb1' }
     if ($partial.Count -gt 0) {
@@ -17640,20 +18439,24 @@ function Start-AdminConsole {
                     }
                     # Solo aparece si el dominio tiene DCs anteriores a este (o en modo limitado, en el propio DC antiguo)
                     '102' {
+                        $reread = if ($context.IsDC -and -not $context.LegacyOs -and $null -ne $script:OlderDcs -and -not (Test-DependencyOptionAvailable)) { Update-DcListsForMenu -Option '102' }
                         if (Test-DependencyOptionAvailable) { Test-OldDcDependencies }
                         elseif ($context.DcUnread) { Write-Host "Opción no disponible: no se ha podido leer si este equipo es un DC (detalle en el log)." -ForegroundColor Yellow }
                         elseif (-not $context.IsDC) { Write-Host "Opción no disponible: este equipo no es un DC." -ForegroundColor Red }
                         elseif ($null -eq $script:OlderDcs) { Write-Host "Opción no disponible: no se han podido leer los DCs del dominio (detalle en el log). Se reintenta al volver al menú pasado un minuto." -ForegroundColor Yellow }
-                        else { Write-Host "Opción no válida: el dominio no tiene DCs que este pueda sustituir." -ForegroundColor Red }
+                        elseif ($reread -eq $false) { Write-Host "Opción no disponible: antes no había DCs que este pudiera sustituir, pero ahora no se han podido volver a leer (detalle en el log). Inténtalo otra vez." -ForegroundColor Yellow }
+                        else { Write-Host "Opción no válida: en lo que ha llegado a este DC, el dominio no tiene DCs que este pueda sustituir." -ForegroundColor Red }
                     }
                     # Solo aparece si hay indicios de un DC retirado
                     '103' {
+                        $reread = if ($context.IsDC -and -not $context.LegacyOs -and -not (Test-RetiredDcOptionAvailable)) { Update-DcListsForMenu -Option '103' }
                         if (Test-RetiredDcOptionAvailable) { Test-RetiredDcCleanup }
                         elseif ($context.LegacyOs) { Write-Host "Opción no válida." -ForegroundColor Red }
                         elseif ($context.DcUnread) { Write-Host "Opción no disponible: no se ha podido leer si este equipo es un DC (detalle en el log)." -ForegroundColor Yellow }
                         elseif (-not $context.IsDC) { Write-Host "Opción no disponible: este equipo no es un DC." -ForegroundColor Red }
                         elseif (Test-RetiredDcStateUnread $script:RetiredDcState) { Write-Host "Opción no disponible: no se ha podido comprobar si hay DCs retirados (detalle en el log). Se reintenta al volver al menú pasado un minuto." -ForegroundColor Yellow }
-                        else { Write-Host "Opción no válida: no hay indicios de ningún DC retirado en este dominio." -ForegroundColor Red }
+                        elseif ($reread -eq $false) { Write-Host "Opción no disponible: antes no había indicios de DCs retirados, pero ahora no se han podido volver a leer (detalle en el log). Inténtalo otra vez." -ForegroundColor Yellow }
+                        else { Write-Host "Opción no válida: no hay indicios de ningún DC retirado en lo que ha llegado a este DC. Si acabas de retirarlo, espera a que replique." -ForegroundColor Red }
                     }
                     'R' { Show-SessionSummary }
                     '0' { $continuar = $false }
